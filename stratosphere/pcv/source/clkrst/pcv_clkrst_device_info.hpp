@@ -15,17 +15,17 @@
  */
 #pragma once
 #include <stratosphere.hpp>
-#include "pcv_clkrst_source.hpp"
+#include "pcv_clkrst_pll_source.hpp"
 
 namespace ams::pcv::clkrst {
 
     enum ClkSystemInfoType : u32 {
-        ClkSystemInfoType_Sclk,
-        ClkSystemInfoType_Cclk,
-        ClkSystemInfoType_Hclk,
-        ClkSystemInfoType_Pclk,
-        ClkSystemInfoType_Emc,
-        ClkSystemInfoType_Aclk,
+        ClkSystemInfoType_Sclk = 0,
+        ClkSystemInfoType_Cclk = 1,
+        ClkSystemInfoType_Hclk = 2,
+        ClkSystemInfoType_Pclk = 3,
+        ClkSystemInfoType_Emc  = 4,
+        ClkSystemInfoType_Aclk = 5,
     };
 
     struct ClkSystemInfo {
@@ -48,6 +48,11 @@ namespace ams::pcv::clkrst {
         ClkDivType_Unk5       = 5, /* 8 bit */
     };
 
+    enum ClkDeviceFlag : u32 {
+        ClkDeviceFlag_Uart             = BIT(1),
+        ClkDeviceFlag_RestrictLowFreq  = BIT(6),
+    };
+
     struct ClkDeviceRegInfo {
         const char *name;
         u32 unk_08;
@@ -67,14 +72,15 @@ namespace ams::pcv::clkrst {
         u32 max_freq_khz;
         u32 parent_ids[8];
         const char *gate_clock_name;
-        u32 unk_c8[10];
+        void *dvfs;
+        u32 parent_fixed_div[8];
     };
+
+    constexpr size_t ClkDeviceRegInfoCount = 76;
 
     void InitializeDeviceInfo(bool is_mariko);
 
     ClkSystemInfo          *GetClkSystemInfoTable();
-    const ClkDeviceRegInfo *GetClkDeviceRegInfoTable();
-
-    u32 GetDeviceMaxFreqKhz(size_t device_index);
+    ClkDeviceRegInfo       *GetClkDeviceRegInfoTable();
 
 }

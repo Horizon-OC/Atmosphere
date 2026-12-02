@@ -13,27 +13,870 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
+#include "pcv_clkrst_pll.hpp"
 #include <stratosphere.hpp>
+#include "../pcv_hardware_type.hpp"
 #include "pcv_clkrst_car.hpp"
+#include "pcv_clkrst_device_clock.hpp"
 #include "pcv_clkrst_pll_data.hpp"
+#include "pcv_clkrst_settings.hpp"
+#include "pcv_clkrst_pll_source.hpp"
 
 namespace ams::pcv::clkrst {
 
     namespace {
 
         constinit const ClkPllInfo *g_clk_pll_info_table = nullptr;
+        constinit u32 g_usb_plls_hw_ctrl = 0;
 
         constinit u8 g_pll_div_table[] = { 1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 16, 18, 20, 24, 30, 32, };
         static_assert(sizeof(g_pll_div_table) == 17);
 
         constexpr u8 PllDivTablePow2[] = { 1, 2, 4, 8, 16, 32, 64, 128, 4, };
 
-        constexpr u32 SdmShift = 13;
-        constexpr u32 SdmRound = 4096;
+        constexpr size_t PllPDivMax  = std::size(g_pll_div_table) - 1;
+        constexpr size_t PllDPDivMax = 7;
+
+        constexpr u32 SdmShift    = 13;
+        constexpr u32 SdmRound    = 4096;
+        constexpr u32 SdmDisabled = 0x10000;
+        constexpr u32 SdmDinMask  = 0xFFFF;
+
+        constexpr u32 PllCnMisc0Reset     = BIT(30);
+        constexpr u32 PllCnMisc1Iddq      = BIT(27);
+        constexpr u32 PllCnMiscDefaults[] = { 0x40080000, 0x08000000, 0x1F720F05, 0x000000C4 };
+
+        constexpr u32 PllABaseIddq            = BIT(25);
+        constexpr u32 PllAMisc0DefaultT210    = 0x12000020;
+        constexpr u32 PllAMisc0DefaultT210B01 = 0x10000000;
+        constexpr u32 PllAMisc2Default        = 0x04000000;
+
+        constexpr u32 PllDMisc0SdmDinMask   = 0xFFFF;
+        constexpr u32 PllDMisc0EnSdm        = BIT(16);
+        constexpr u32 PllDMisc0Iddq         = BIT(20);
+        constexpr u32 PllDMisc0DefaultValue = BIT(18) | PllDMisc0Iddq;
+        constexpr u32 PllDMisc0DsiClkEnable = BIT(21);
+        constexpr u32 PllDMisc1DefaultT210  = 0x20;
+
+        constexpr u32 PllDssBaseIddq          = BIT(18);
+        constexpr u32 PllDpSsCfgSsEnable      = BIT(30);
+        constexpr u32 PllDssMisc0DefaultT210  = 0x40000020;
+        constexpr u32 PllDssMisc0Default      = 0x40000000;
+        constexpr u32 PllD2Misc1Default       = 0x90000000;
+        constexpr u32 PllDpMisc1Default       = 0x80000000;
+        constexpr u32 PllDpMisc2DefaultT210   = 0xF400F0DA;
+        constexpr u32 PllDpMisc2DefaultT210B01 = 0xF600F200;
+        constexpr u32 PllDpMisc3DefaultT210   = 0x2004F400;
+        constexpr u32 PllDpMisc3DefaultT210B01 = 0x2005F600;
+
+        constexpr u32 PllRefEBaseClearT210B01 = BIT(22);
+        constexpr u32 PllRefEMisc0Iddq        = BIT(24);
+        constexpr u32 PllRefEMisc0Lock        = BIT(27);
+        constexpr u32 PllRefEMisc0Default     = 0x41000000;
+
+        constexpr u32 PllUBaseClkEnableUsb   = BIT(21);
+        constexpr u32 PllUBaseClkEnableHsic  = BIT(22);
+        constexpr u32 PllUBaseClkEnableIcusb = BIT(23);
+        constexpr u32 PllUBaseClkEnable48M   = BIT(25);
+        constexpr u32 PllUMisc0Iddq          = BIT(31);
+        constexpr u32 PllUMisc0Default       = 0xA0000000;
+
+        constexpr u32 PllUHwPwrdnCfg0ClkSwitchSwctl  = BIT(0);
+        constexpr u32 PllUHwPwrdnCfg0ClkEnableSwctl  = BIT(2);
+        constexpr u32 PllUHwPwrdnCfg0UseLockdet      = BIT(6);
+        constexpr u32 PllUHwPwrdnCfg0UseSwitchDetect = BIT(7);
+        constexpr u32 PllUHwPwrdnCfg0SeqEnable       = BIT(24);
+        constexpr u32 PllUHwPwrdnCfg0IddqPdInclude   = BIT(28);
+
+        constexpr u32 XusbPllCfg0UtmiPllLockDlyMask = 0x3FF;
+        constexpr u32 XusbPllCfg0PllULockDlyMask    = 0x3FF << 14;
+
+        constexpr u32 UtmiPllRefKhz = 38400;
+
+        constexpr u32 UtmipPllCfg0DivMShift = 8;
+        constexpr u32 UtmipPllCfg0DivNShift = 16;
+        constexpr u32 UtmipPllCfg0DivMask   = 0xFF;
+        constexpr u32 UtmipPllDivP          = 1;
+
+        constexpr u32 UtmipPllCfg1XtalFreqCountMask         = 0xFFF;
+        constexpr u32 UtmipPllCfg1XtalFreqCount             = 0x80;
+        constexpr u32 UtmipPllCfg1ForcePllEnablePowerdown   = BIT(14);
+        constexpr u32 UtmipPllCfg1ForcePllEnablePowerup     = BIT(15);
+        constexpr u32 UtmipPllCfg1ForcePllUPowerdown        = BIT(16);
+        constexpr u32 UtmipPllCfg1EnableDlyCountMask        = 0x1F << 27;
+
+        constexpr u32 UtmipPllCfg2StableCountMask        = 0xFFF << 6;
+        constexpr u32 UtmipPllCfg2ForcePdSampAPowerdown  = BIT(0);
+        constexpr u32 UtmipPllCfg2ForcePdSampAPowerup    = BIT(1);
+        constexpr u32 UtmipPllCfg2ForcePdSampBPowerdown  = BIT(2);
+        constexpr u32 UtmipPllCfg2ForcePdSampBPowerup    = BIT(3);
+        constexpr u32 UtmipPllCfg2ForcePdSampDPowerdown  = BIT(24);
+        constexpr u32 UtmipPllCfg2ForcePdSampDPowerup    = BIT(25);
+
+        constexpr u32 UtmiPllHwPwrdnCfg0IddqOverride   = BIT(1);
+        constexpr u32 UtmiPllHwPwrdnCfg0ClkEnableSwctl = BIT(2);
+        constexpr u32 UtmiPllHwPwrdnCfg0UseLockdet     = BIT(6);
+        constexpr u32 UtmiPllHwPwrdnCfg0SeqEnable      = BIT(24);
+        constexpr u32 UtmiPllHwPwrdnCfg0Lock           = BIT(31);
+
+        constexpr u32 PllEAuxPllpSel      = BIT(2);
+        constexpr u32 PllEAuxUseLockdet   = BIT(3);
+        constexpr u32 PllEAuxEnableSwctl  = BIT(4);
+        constexpr u32 PllEAuxSsSwctl      = BIT(6);
+        constexpr u32 PllEAuxSeqEnable    = BIT(24);
+        constexpr u32 PllEAuxPllreSel     = BIT(28);
+        constexpr u32 PllEAuxSsSeqInclude = BIT(31);
+
+        constexpr u32 PllEMiscPts         = BIT(8);
+        constexpr u32 PllEMiscLockEnable  = BIT(9);
+        constexpr u32 PllEMiscIddqSwValue = BIT(13);
+        constexpr u32 PllEMiscIddqSwCtrl  = BIT(14);
+
+        constexpr u32 PllESsCntlBypassSs          = BIT(10);
+        constexpr u32 PllESsCntlInterpReset       = BIT(11);
+        constexpr u32 PllESsCntlSscByp            = BIT(12);
+        constexpr u32 PllESsCntlCoefficientsMask  = 0x3FFFC1FF;
+
+        constexpr size_t PllCount = std::size(impl::PllInfoTableT210);
+
+        constinit bool g_pll_setup_done[PllCount] = {};
+
+        constexpr auto PllSourceIds = [] {
+            std::array<ClkSourceId, PllCount> ids = {};
+            ids.fill(ClkSourceId_Invalid);
+
+            ids[FindPllIndex("PLLC0")]    = ClkSourceId_PllC0;
+            ids[FindPllIndex("PLLC2")]    = ClkSourceId_PllC2;
+            ids[FindPllIndex("PLLC3")]    = ClkSourceId_PllC3;
+            ids[FindPllIndex("PLLA1")]    = ClkSourceId_PllA1;
+            ids[FindPllIndex("PLLA")]     = ClkSourceId_PllA;
+            ids[FindPllIndex("PLLD0")]    = ClkSourceId_PllD0;
+            ids[FindPllIndex("PLLD2")]    = ClkSourceId_PllD2;
+            ids[FindPllIndex("PLLDP")]    = ClkSourceId_PllDP;
+            ids[FindPllIndex("PLLREFE0")] = ClkSourceId_PllREFE0;
+
+            return ids;
+        }();
+
+        inline size_t GetPllIndex(const ClkPllInfo &info) {
+            return std::addressof(info) - g_clk_pll_info_table;
+        }
+
+        inline bool IsPllSetupDone(const ClkPllInfo &info) {
+            return g_pll_setup_done[GetPllIndex(info)];
+        }
+
+        inline bool IsPllEnabled(const ClkPllInfo &info, u32 base) {
+            return (base & BIT(info.enable_bit)) != 0;
+        }
+
+        u32 CountPllChildren(const ClkPllInfo &info, bool enabled_only) {
+            return CountDevicesUsingClockSource(PllSourceIds[GetPllIndex(info)], enabled_only);
+        }
+
+        void FlushPllReg(u32 reg) {
+            AMS_UNUSED(ReadCarReg(reg));
+            __asm__ __volatile__("dsb st" ::: "memory");
+            SleepUs(1);
+        }
+
+        void WritePllReg(u32 reg, u32 value) {
+            WriteCarReg(reg, value);
+            FlushPllReg(reg);
+        }
+
+        inline u32 SetPllDivs(const ClkPllInfo &info, u32 reg, u32 divp, u32 divn, u32 divm) {
+            return (reg & ~(info.m_div_mask | info.n_div_mask | info.p_div_mask)) | (divm << info.m_div_shift) | (divn << info.n_div_shift) | (divp << info.p_div_shift);
+        }
+
+        inline bool HasPllDivs(const ClkPllInfo &info, u32 reg, u32 divp, u32 divn, u32 divm) {
+            return ((reg & info.m_div_mask) >> info.m_div_shift) == divm && ((reg & info.n_div_mask) >> info.n_div_shift) == divn && ((reg & info.p_div_mask) >> info.p_div_shift) == divp;
+        }
+
+        void WaitPllLock(const ClkPllInfo &info, u32 lock_reg, u32 lock_mask) {
+            for (u32 retries = (info.param->lock_delay >> 1) + 1; retries > 0; --retries) {
+                SleepUs(2);
+                if ((ReadCarReg(lock_reg) & lock_mask) != 0) {
+                    SleepUs(2);
+                    return;
+                }
+            }
+        }
+
+        inline void WaitPllBaseLock(const ClkPllInfo &info) {
+            WaitPllLock(info, info.base_reg, BIT(info.lock_bit));
+        }
+
+        u32 ReadPllSdm(const ClkPllInfo &info) {
+            const ClkPllSdm &sdm = *info.sdm;
+            if ((ReadCarReg(info.misc_regs[sdm.en_reg_idx]) & sdm.en_mask) == 0) {
+                return SdmDisabled;
+            }
+
+            return (ReadCarReg(info.misc_regs[sdm.sdm_reg_idx]) >> sdm.sdm_shift) & SdmDinMask;
+        }
+
+        void WritePllSdm(const ClkPllInfo &info, u32 sdm_din) {
+            const ClkPllSdm &sdm = *info.sdm;
+            const bool enable    = sdm_din < SdmDisabled;
+
+            if (enable) {
+                const u32 sdm_reg = info.misc_regs[sdm.sdm_reg_idx];
+                WriteCarReg(sdm_reg, (ReadCarReg(sdm_reg) & ~(SdmDinMask << sdm.sdm_shift)) | (sdm_din << sdm.sdm_shift));
+            }
+
+            const u32 en_reg = info.misc_regs[sdm.en_reg_idx];
+            const u32 en_val = ReadCarReg(en_reg);
+            if (enable != ((en_val & sdm.en_mask) != 0)) {
+                WritePllReg(en_reg, en_val ^ sdm.en_mask);
+            }
+        }
+
+        void SetupPllD(const ClkPllInfo &info, u32 misc1) {
+            const u32 misc0 = ReadCarReg(info.misc_regs[0]) & (PllDMisc0SdmDinMask | PllDMisc0DsiClkEnable);
+            WriteCarReg(info.misc_regs[0], misc0 | PllDMisc0EnSdm | PllDMisc0DefaultValue);
+            WriteCarReg(info.misc_regs[1], misc1);
+            FlushPllReg(info.misc_regs[1]);
+
+            g_pll_setup_done[GetPllIndex(info)] = true;
+        }
+
+        void SetupPllDss(const ClkPllInfo &info, u32 misc0, u32 dp_misc2, u32 dp_misc3) {
+            if ((info.flags & PllInfoFlag_PllDP) != 0) {
+                WriteCarReg(info.misc_regs[0], misc0);
+                WriteCarReg(info.misc_regs[1], PllDpMisc1Default);
+                WriteCarReg(info.misc_regs[2], dp_misc2);
+                WriteCarReg(info.misc_regs[3], dp_misc3);
+            } else if ((info.flags & PllInfoFlag_PllD2) != 0) {
+                WriteCarReg(info.misc_regs[0], misc0);
+                WriteCarReg(info.misc_regs[1], PllD2Misc1Default);
+            } else {
+                WriteCarReg(info.misc_regs[0], PllDssMisc0Default);
+            }
+
+            FlushPllReg(info.misc_regs[0]);
+
+            g_pll_setup_done[GetPllIndex(info)] = true;
+        }
+
+        void EnablePll(const ClkPllInfo &info, u32 iddq_reg, u32 iddq_mask, u32 lock_reg, u32 lock_mask) {
+            if (IsPllEnabled(info, ReadCarReg(info.base_reg))) {
+                return;
+            }
+
+            WritePllReg(iddq_reg, ReadCarReg(iddq_reg) & ~iddq_mask);
+            SleepUs(4);
+            WritePllReg(info.base_reg, ReadCarReg(info.base_reg) | BIT(info.enable_bit));
+
+            WaitPllLock(info, lock_reg, lock_mask);
+        }
+
+        void DisablePll(const ClkPllInfo &info, u32 iddq_reg, u32 iddq_mask) {
+            WritePllReg(info.base_reg, ReadCarReg(info.base_reg) & ~BIT(info.enable_bit));
+            WritePllReg(iddq_reg, ReadCarReg(iddq_reg) | iddq_mask);
+
+            if (!IsPllSetupDone(info)) {
+                info.param->setup_fn(info);
+            }
+        }
+
+        void RelockPll(const ClkPllInfo &info, u32 base, u32 divp, u32 divn, u32 divm, const ClkPllSdm *sdm, u32 sdm_din) {
+            const u32 enable_mask = BIT(info.enable_bit);
+            const u32 disabled    = base & ~enable_mask;
+
+            WritePllReg(info.base_reg, disabled);
+            if (sdm != nullptr) {
+                WritePllSdm(info, sdm_din);
+            }
+
+            const u32 new_base = SetPllDivs(info, disabled, divp, divn, divm);
+            WritePllReg(info.base_reg, new_base);
+            WritePllReg(info.base_reg, new_base | enable_mask);
+        }
+
+        size_t RoundPToPDiv(const u8 *pdiv_table, size_t max_divp, u32 p) {
+            size_t index = 0;
+            while (index < max_divp && p > pdiv_table[index]) {
+                ++index;
+            }
+            return index;
+        }
+
+        bool ConfigurePllOutRatio(const ClkPllInfo &info, u32 ref_khz, u32 target_khz) {
+            if (static_cast<s32>(target_khz) <= 0) {
+                return true;
+            }
+
+            if (ref_khz == 0) {
+                return false;
+            }
+
+            const ClkPllParam &param = *info.param;
+
+            /* Clamp max */
+            const u32 out_khz = std::min(target_khz, param.max_freq / 1000);
+            const u32 out_hz  = out_khz * 1000;
+
+            /* If it is fixed, ensure the request does not violate it. */
+            if (param.fixed_rate != 0 && out_hz != param.fixed_rate) {
+                return false;
+            }
+
+            AMS_ABORT_UNLESS((info.flags & PllInfoFlag_OutRatio) != 0);
+
+            const u32 divider = util::DivideUp(2 * ref_khz, out_khz);
+            const u32 ratio   = divider >= 2 ? divider - 2 : 0;
+            if (ratio > (info.ratio_mask >> info.ratio_shift)) {
+                return false;
+            }
+
+            ConfigurePllOut(info, ratio);
+
+            return true;
+        }
+
+        bool GetPllConfig(const ClkPllInfo &info, u32 ref_khz, u32 target_khz, ClkPllCfg &out_cfg, u32 &out_divp) {
+            const ClkPllParam &param = *info.param;
+
+            const bool is_plld     = (info.flags & PllInfoFlag_PllD) != 0;
+            const u8 *pdiv_table   = is_plld ? PllDivTablePow2 : g_pll_div_table;
+            const size_t max_divp  = is_plld ? PllDPDivMax : PllPDivMax;
+
+            /* Ensure we're not below the minimum. */
+            const u32 ref_hz = ref_khz * 1000;
+            if (ref_hz < param.cf_min_hz) {
+                return false;
+            }
+
+            const u32 target_hz = (target_khz << (is_plld ? 1 : 0)) * 1000;
+
+            out_divp = 0;
+            for (const ClkPllCfg &cfg : std::span(param.cfg, param.cfg_count)) {
+                if (cfg.inHz != ref_hz || cfg.outHz != target_hz) {
+                    continue;
+                }
+
+                if (cfg.p != 0) {
+                    out_divp = RoundPToPDiv(pdiv_table, max_divp, cfg.p);
+                    if (pdiv_table[out_divp] == cfg.p) {
+                        if (param.fixed_rate != 0 && target_hz != param.fixed_rate) {
+                            return false;
+                        }
+
+                        out_cfg = cfg;
+                        return true;
+                    }
+                }
+
+                break;
+            }
+
+            if (param.fixed_rate != 0) {
+                AMS_ABORT_UNLESS(target_hz != param.fixed_rate);
+                return false;
+            }
+
+            const u32 ref_div    = param.ref_div != 0 ? param.ref_div : ref_hz / param.cf_min_hz;
+            const u32 cf_hz      = ref_hz / ref_div;
+            const u32 vco_min_hz = util::DivideUp(param.vco_min_hz, cf_hz) * cf_hz;
+            const u32 p_numer    = target_hz + vco_min_hz - 1;
+
+            u32 rounded_p = std::numeric_limits<u32>::max();
+            if (target_hz <= p_numer) {
+                out_divp  = RoundPToPDiv(pdiv_table, max_divp, p_numer / target_hz);
+                rounded_p = pdiv_table[out_divp];
+            }
+
+            const u32 vco_hz = std::min(std::max(rounded_p * target_hz, vco_min_hz), param.vco_max_hz);
+
+            out_cfg   = {};
+            out_cfg.m = ref_div;
+            out_cfg.n = vco_hz / cf_hz;
+            out_cfg.p = rounded_p;
+            if (info.sdm != nullptr) {
+                out_cfg.sdm = static_cast<u16>((static_cast<u64>(vco_hz % cf_hz) << SdmShift) / cf_hz - SdmRound);
+            }
+
+            return true;
+        }
+
+        void EnablePllCn(const ClkPllInfo &info) {
+            if (IsPllEnabled(info, ReadCarReg(info.base_reg))) {
+                return;
+            }
+
+            WritePllReg(info.misc_regs[1], ReadCarReg(info.misc_regs[1]) & ~PllCnMisc1Iddq);
+            SleepUs(4);
+            WritePllReg(info.misc_regs[0], ReadCarReg(info.misc_regs[0]) & ~PllCnMisc0Reset);
+            WritePllReg(info.base_reg, ReadCarReg(info.base_reg) | BIT(info.enable_bit));
+
+            WaitPllBaseLock(info);
+            ReloadPllCnSourceClock(info);
+        }
+
+        void DisablePllCn(const ClkPllInfo &info) {
+            WritePllReg(info.base_reg, ReadCarReg(info.base_reg) & ~BIT(info.enable_bit));
+            WritePllReg(info.misc_regs[0], ReadCarReg(info.misc_regs[0]) | PllCnMisc0Reset);
+            WritePllReg(info.misc_regs[1], ReadCarReg(info.misc_regs[1]) | PllCnMisc1Iddq);
+
+            if (!IsPllSetupDone(info)) {
+                info.param->setup_fn(info);
+            }
+        }
+
+        bool ConfigurePllCn(const ClkPllInfo &info, u32 divp, u32 divn, u32 divm, u32 flags) {
+            const u32 base = ReadCarReg(info.base_reg);
+
+            if (IsPllEnabled(info, base)) {
+                if (HasPllDivs(info, base, divp, divn, divm)) {
+                    return true;
+                }
+
+                if ((flags & PllConfigFlag_IgnoreEnabledChildren) == 0 && CountPllChildren(info, true) > 0) {
+                    return false;
+                }
+
+                if (IsPllSetupDone(info)) {
+                    RelockPll(info, base, divp, divn, divm, nullptr, 0);
+                    WaitPllBaseLock(info);
+                    ReloadPllCnSourceClock(info);
+                    return true;
+                }
+            } else if (IsPllSetupDone(info)) {
+                WritePllReg(info.base_reg, SetPllDivs(info, base, divp, divn, divm));
+                EnablePllCn(info);
+                return true;
+            }
+
+            DisablePllCn(info);
+            WritePllReg(info.base_reg, SetPllDivs(info, ReadCarReg(info.base_reg), divp, divn, divm));
+            EnablePllCn(info);
+            return true;
+        }
+
+        void EnablePllA(const ClkPllInfo &info) {
+            EnablePll(info, info.base_reg, PllABaseIddq, info.base_reg, BIT(info.lock_bit));
+        }
+
+        bool ConfigurePllA(const ClkPllInfo &info, u32 divp, u32 divn, u32 divm, u32 sdm_din) {
+            const u32 base    = ReadCarReg(info.base_reg);
+            const u32 cur_sdm = ReadPllSdm(info);
+
+            if (IsPllEnabled(info, base)) {
+                if (HasPllDivs(info, base, divp, divn, divm) && cur_sdm == sdm_din) {
+                    return true;
+                }
+
+                if (static_cast<s32>(GetNodeFreq(ClkSourceId_PllA0)) >= 1) {
+                    return false;
+                }
+
+                if (CountPllChildren(info, true) > 0) {
+                    return false;
+                }
+
+                if (IsPllSetupDone(info)) {
+                    RelockPll(info, base, divp, divn, divm, info.sdm, sdm_din);
+                    WaitPllBaseLock(info);
+                    return true;
+                }
+            } else if (IsPllSetupDone(info)) {
+                WritePllSdm(info, sdm_din);
+                WritePllReg(info.base_reg, SetPllDivs(info, base, divp, divn, divm));
+                EnablePllA(info);
+                return true;
+            }
+
+            DisablePll(info, info.base_reg, PllABaseIddq);
+            const u32 reloaded = ReadCarReg(info.base_reg);
+            WritePllSdm(info, sdm_din);
+            WritePllReg(info.base_reg, SetPllDivs(info, reloaded, divp, divn, divm));
+            EnablePllA(info);
+            return true;
+        }
+
+        bool ConfigurePllD(const ClkPllInfo &info, u32 divp, u32 divn, u32 divm, u32 sdm_din, u32 flags) {
+            AMS_ABORT_UNLESS((flags & (PllConfigFlag_PllDDsiEnable | PllConfigFlag_PllDDsiDisable)) != (PllConfigFlag_PllDDsiEnable | PllConfigFlag_PllDDsiDisable));
+
+            const u32 misc0_reg    = info.misc_regs[0];
+            const u32 base         = ReadCarReg(info.base_reg);
+            const u32 misc0        = ReadCarReg(misc0_reg);
+            const u32 cur_sdm      = ReadPllSdm(info);
+            const bool enabled     = IsPllEnabled(info, base);
+            const bool dsi_on      = (misc0 & PllDMisc0DsiClkEnable) != 0;
+            const bool dsi_enable  = (flags & PllConfigFlag_PllDDsiEnable) != 0;
+            const bool dsi_disable = (flags & PllConfigFlag_PllDDsiDisable) != 0;
+
+            if (enabled) {
+                if (HasPllDivs(info, base, divp, divn, divm) && cur_sdm == sdm_din) {
+                    if (dsi_on ? dsi_disable : dsi_enable) {
+                        WritePllReg(misc0_reg, misc0 ^ PllDMisc0DsiClkEnable);
+                    }
+                    return true;
+                }
+
+                if (CountPllChildren(info, false) > 0) {
+                    return false;
+                }
+            }
+
+            if (dsi_on) {
+                WritePllReg(misc0_reg, misc0 & ~PllDMisc0DsiClkEnable);
+            }
+
+            if (!IsPllSetupDone(info)) {
+                DisablePll(info, misc0_reg, PllDMisc0Iddq);
+                const u32 reloaded = ReadCarReg(info.base_reg);
+                WritePllSdm(info, sdm_din);
+                WritePllReg(info.base_reg, SetPllDivs(info, reloaded, divp, divn, divm));
+                EnablePll(info, misc0_reg, PllDMisc0Iddq, info.base_reg, BIT(info.lock_bit));
+            } else if (enabled) {
+                RelockPll(info, base, divp, divn, divm, info.sdm, sdm_din);
+                WaitPllBaseLock(info);
+            } else {
+                WritePllSdm(info, sdm_din);
+                WritePllReg(info.base_reg, SetPllDivs(info, base, divp, divn, divm));
+                EnablePll(info, misc0_reg, PllDMisc0Iddq, info.base_reg, BIT(info.lock_bit));
+            }
+
+            if (dsi_enable || (!dsi_disable && dsi_on)) {
+                WritePllReg(misc0_reg, ReadCarReg(misc0_reg) | PllDMisc0DsiClkEnable);
+            }
+
+            return true;
+        }
+
+        void EnablePllDss(const ClkPllInfo &info) {
+            if (IsPllEnabled(info, ReadCarReg(info.base_reg))) {
+                return;
+            }
+
+            EnablePll(info, info.base_reg, PllDssBaseIddq, info.base_reg, BIT(info.lock_bit));
+
+            if ((info.flags & PllInfoFlag_PllDP) != 0) {
+                WritePllReg(info.misc_regs[1], ReadCarReg(info.misc_regs[1]) | PllDpSsCfgSsEnable);
+            }
+        }
+
+        void DisablePllDss(const ClkPllInfo &info) {
+            if ((info.flags & PllInfoFlag_PllDP) != 0) {
+                WritePllReg(info.misc_regs[1], ReadCarReg(info.misc_regs[1]) & ~PllDpSsCfgSsEnable);
+            }
+
+            DisablePll(info, info.base_reg, PllDssBaseIddq);
+        }
+
+        bool ConfigurePllDss(const ClkPllInfo &info, u32 divp, u32 divn, u32 divm, u32 sdm_din) {
+            const bool has_sdm = info.sdm != nullptr;
+            const u32 base     = ReadCarReg(info.base_reg);
+            const u32 cur_sdm  = has_sdm ? ReadPllSdm(info) : 0;
+            const bool enabled = IsPllEnabled(info, base);
+
+            if (enabled) {
+                if (HasPllDivs(info, base, divp, divn, divm) && cur_sdm == sdm_din) {
+                    return true;
+                }
+
+                if (has_sdm) {
+                    if (CountPllChildren(info, false) > 0) {
+                        return false;
+                    }
+                } else {
+                    if (CountDevicesUsingClockSource(ClkSourceId_PllC40, true) > 0 || CountDevicesUsingClockSource(ClkSourceId_PllC41, true) > 0 || CountDevicesUsingClockSource(ClkSourceId_PllC42, true) > 0 || static_cast<s32>(GetNodeFreq(ClkSourceId_PllC43)) >= 1) {
+                        return false;
+                    }
+                }
+            }
+
+            u32 reg     = base;
+            bool relock = false;
+            if (!IsPllSetupDone(info) || (info.flags & PllInfoFlag_PllDP) != 0) {
+                DisablePllDss(info);
+                reg = ReadCarReg(info.base_reg);
+            } else if (enabled) {
+                relock = true;
+                reg    = base & ~BIT(info.enable_bit);
+                WritePllReg(info.base_reg, reg);
+            }
+
+            if (has_sdm) {
+                WritePllSdm(info, sdm_din);
+            }
+
+            const u32 new_base = SetPllDivs(info, reg, divp, divn, divm);
+            WritePllReg(info.base_reg, new_base);
+
+            if (relock) {
+                WritePllReg(info.base_reg, new_base | BIT(info.enable_bit));
+                WaitPllBaseLock(info);
+            } else {
+                EnablePllDss(info);
+            }
+
+            return true;
+        }
+
+        void EnablePllRefE(const ClkPllInfo &info) {
+            EnablePll(info, info.misc_regs[0], PllRefEMisc0Iddq, info.misc_regs[0], PllRefEMisc0Lock);
+        }
+
+        bool ConfigurePllRefE(const ClkPllInfo &info, u32 divp, u32 divn, u32 divm) {
+            const u32 base = ReadCarReg(info.base_reg);
+
+            if (IsPllEnabled(info, base)) {
+                if (HasPllDivs(info, base, divp, divn, divm)) {
+                    return true;
+                }
+
+                if (CountPllChildren(info, true) > 0) {
+                    return false;
+                }
+
+                if (IsPllSetupDone(info)) {
+                    RelockPll(info, base, divp, divn, divm, nullptr, 0);
+                    WaitPllLock(info, info.misc_regs[0], PllRefEMisc0Lock);
+                    return true;
+                }
+            } else if (IsPllSetupDone(info)) {
+                WritePllReg(info.base_reg, SetPllDivs(info, base, divp, divn, divm));
+                EnablePllRefE(info);
+                return true;
+            }
+
+            DisablePll(info, info.misc_regs[0], PllRefEMisc0Iddq);
+            WritePllReg(info.base_reg, SetPllDivs(info, ReadCarReg(info.base_reg), divp, divn, divm));
+            EnablePllRefE(info);
+            return true;
+        }
+
+        void SetPllUHwControl(const ClkPllInfo &info) {
+            constexpr u32 ClkEnables = PllUBaseClkEnableHsic | PllUBaseClkEnableIcusb | PllUBaseClkEnable48M;
+
+            const u32 base = (ReadCarReg(info.base_reg) & ~(PllUBaseClkEnableUsb | ClkEnables)) | ClkEnables;
+            WritePllReg(info.base_reg, base);
+
+            const u32 override_mask = BIT(info.override_bit);
+            if ((base & override_mask) == 0) {
+                return;
+            }
+
+            if (g_usb_plls_hw_ctrl == 0) {
+                return;
+            }
+
+            WritePllReg(info.base_reg, base & ~override_mask);
+
+            constexpr u32 HwPwrdnClearMask = PllUHwPwrdnCfg0ClkSwitchSwctl | PllUHwPwrdnCfg0ClkEnableSwctl | PllUHwPwrdnCfg0UseLockdet | PllUHwPwrdnCfg0UseSwitchDetect | PllUHwPwrdnCfg0IddqPdInclude;
+            const u32 hw_pwrdn_set = PllUHwPwrdnCfg0UseLockdet | PllUHwPwrdnCfg0UseSwitchDetect | (IsMariko() ? 0 : PllUHwPwrdnCfg0IddqPdInclude);
+            WriteCarReg(CLK_RST_CONTROLLER_PLLU_HW_PWRDN_CFG0, (ReadCarReg(CLK_RST_CONTROLLER_PLLU_HW_PWRDN_CFG0) & ~HwPwrdnClearMask) | hw_pwrdn_set);
+
+            WritePllReg(CLK_RST_CONTROLLER_XUSB_PLL_CFG0, ReadCarReg(CLK_RST_CONTROLLER_XUSB_PLL_CFG0) & ~XusbPllCfg0PllULockDlyMask);
+            WritePllReg(CLK_RST_CONTROLLER_PLLU_HW_PWRDN_CFG0, ReadCarReg(CLK_RST_CONTROLLER_PLLU_HW_PWRDN_CFG0) | PllUHwPwrdnCfg0SeqEnable);
+        }
+
+        bool ConfigurePllU(const ClkPllInfo &info, u32 divp, u32 divn, u32 divm) {
+            const u32 base = ReadCarReg(info.base_reg);
+
+            if (IsPllEnabled(info, base)) {
+                if (!HasPllDivs(info, base, divp, divn, divm)) {
+                    return false;
+                }
+            } else {
+                AMS_ABORT_UNLESS((base & BIT(info.override_bit)) != 0);
+
+                if (!IsPllSetupDone(info)) {
+                    info.param->setup_fn(info);
+                }
+
+                WritePllReg(info.base_reg, SetPllDivs(info, base, divp, divn, divm));
+                EnablePll(info, info.misc_regs[0], PllUMisc0Iddq, info.base_reg, BIT(info.lock_bit));
+            }
+
+            SetPllUHwControl(info);
+            return true;
+        }
+
+        bool ConfigureUtmiPll(const ClkPllInfo &info, u32 divp, u32 divn, u32 divm) {
+            const u32 cfg0     = ReadCarReg(CLK_RST_CONTROLLER_UTMIP_PLL_CFG0);
+            const u32 cur_divm = (cfg0 >> UtmipPllCfg0DivMShift) & UtmipPllCfg0DivMask;
+            const u32 cur_divn = (cfg0 >> UtmipPllCfg0DivNShift) & UtmipPllCfg0DivMask;
+            if (divp != UtmipPllDivP || cur_divm != divm || cur_divn != divn) {
+                return false;
+            }
+
+            AMS_ABORT_UNLESS(GetNodeFreq(ClkSourceId_PllRef) == UtmiPllRefKhz);
+
+            const u32 hw_pwrdn = ReadCarReg(CLK_RST_CONTROLLER_UTMIPLL_HW_PWRDN_CFG0);
+            if ((hw_pwrdn & UtmiPllHwPwrdnCfg0IddqOverride) != 0) {
+                WriteCarReg(CLK_RST_CONTROLLER_UTMIPLL_HW_PWRDN_CFG0, hw_pwrdn & ~UtmiPllHwPwrdnCfg0IddqOverride);
+                SleepUs(10);
+            }
+
+            if ((ReadCarReg(CLK_RST_CONTROLLER_UTMIPLL_HW_PWRDN_CFG0) & UtmiPllHwPwrdnCfg0SeqEnable) != 0) {
+                return true;
+            }
+
+            WriteCarReg(CLK_RST_CONTROLLER_UTMIP_PLL_CFG2, ReadCarReg(CLK_RST_CONTROLLER_UTMIP_PLL_CFG2) & ~UtmipPllCfg2StableCountMask);
+
+            constexpr u32 Cfg1ClearMask = UtmipPllCfg1XtalFreqCountMask | UtmipPllCfg1ForcePllUPowerdown | UtmipPllCfg1EnableDlyCountMask;
+            WriteCarReg(CLK_RST_CONTROLLER_UTMIP_PLL_CFG1, (ReadCarReg(CLK_RST_CONTROLLER_UTMIP_PLL_CFG1) & ~Cfg1ClearMask) | UtmipPllCfg1ForcePllUPowerdown | UtmipPllCfg1XtalFreqCount);
+
+            constexpr u32 Cfg1PowerMask = UtmipPllCfg1ForcePllEnablePowerdown | UtmipPllCfg1ForcePllEnablePowerup;
+            const u32 cfg1 = ReadCarReg(CLK_RST_CONTROLLER_UTMIP_PLL_CFG1);
+            if ((cfg1 & Cfg1PowerMask) != UtmipPllCfg1ForcePllEnablePowerup) {
+                WritePllReg(CLK_RST_CONTROLLER_UTMIP_PLL_CFG1, (cfg1 & ~Cfg1PowerMask) | UtmipPllCfg1ForcePllEnablePowerup);
+                WaitPllLock(info, CLK_RST_CONTROLLER_UTMIPLL_HW_PWRDN_CFG0, UtmiPllHwPwrdnCfg0Lock);
+
+                constexpr u32 SampPowerups   = UtmipPllCfg2ForcePdSampAPowerup | UtmipPllCfg2ForcePdSampBPowerup | UtmipPllCfg2ForcePdSampDPowerup;
+                constexpr u32 SampPowerdowns = UtmipPllCfg2ForcePdSampAPowerdown | UtmipPllCfg2ForcePdSampBPowerdown | UtmipPllCfg2ForcePdSampDPowerdown;
+                WriteCarReg(CLK_RST_CONTROLLER_UTMIP_PLL_CFG2, (ReadCarReg(CLK_RST_CONTROLLER_UTMIP_PLL_CFG2) & ~(SampPowerups | SampPowerdowns)) | SampPowerups);
+            }
+
+            if (g_usb_plls_hw_ctrl == 0) {
+                return true;
+            }
+
+            WriteCarReg(CLK_RST_CONTROLLER_UTMIP_PLL_CFG1, ReadCarReg(CLK_RST_CONTROLLER_UTMIP_PLL_CFG1) & ~Cfg1PowerMask);
+
+            const u32 hw_lockdet = ReadCarReg(CLK_RST_CONTROLLER_UTMIPLL_HW_PWRDN_CFG0) & ~(UtmiPllHwPwrdnCfg0ClkEnableSwctl | UtmiPllHwPwrdnCfg0UseLockdet);
+            WriteCarReg(CLK_RST_CONTROLLER_UTMIPLL_HW_PWRDN_CFG0, hw_lockdet | UtmiPllHwPwrdnCfg0UseLockdet);
+
+            WritePllReg(CLK_RST_CONTROLLER_XUSB_PLL_CFG0, ReadCarReg(CLK_RST_CONTROLLER_XUSB_PLL_CFG0) & ~XusbPllCfg0UtmiPllLockDlyMask);
+            WritePllReg(CLK_RST_CONTROLLER_UTMIPLL_HW_PWRDN_CFG0, ReadCarReg(CLK_RST_CONTROLLER_UTMIPLL_HW_PWRDN_CFG0) | UtmiPllHwPwrdnCfg0SeqEnable);
+
+            return true;
+        }
+
+        bool ConfigurePllE(const ClkPllInfo &info, u32 divp, u32 divn, u32 divm, u32 flags) {
+            const u32 misc_reg = info.misc_regs[0];
+
+            if ((flags & PllConfigFlag_PllEHwControl) != 0) {
+                if (!IsPllEnabled(info, ReadCarReg(info.base_reg))) {
+                    return false;
+                }
+
+                if ((ReadCarReg(CLK_RST_CONTROLLER_PLLE_AUX) & PllEAuxSeqEnable) == 0) {
+                    WriteCarReg(misc_reg, ReadCarReg(misc_reg) & ~PllEMiscIddqSwCtrl);
+
+                    constexpr u32 AuxClearMask = PllEAuxUseLockdet | PllEAuxEnableSwctl | PllEAuxSsSwctl | PllEAuxSsSeqInclude;
+                    const u32 aux = (ReadCarReg(CLK_RST_CONTROLLER_PLLE_AUX) & ~AuxClearMask) | PllEAuxUseLockdet | PllEAuxSsSeqInclude;
+                    WritePllReg(CLK_RST_CONTROLLER_PLLE_AUX, aux);
+                    WritePllReg(CLK_RST_CONTROLLER_PLLE_AUX, aux | PllEAuxSeqEnable);
+                }
+
+                return true;
+            }
+
+            const u32 base = ReadCarReg(info.base_reg);
+            if (IsPllEnabled(info, base)) {
+                return HasPllDivs(info, base, divp, divn, divm);
+            }
+
+            const u32 aux = ReadCarReg(CLK_RST_CONTROLLER_PLLE_AUX);
+            AMS_ABORT_UNLESS((aux & PllEAuxSeqEnable) == 0);
+            WritePllReg(CLK_RST_CONTROLLER_PLLE_AUX, aux & ~(PllEAuxPllpSel | PllEAuxSeqEnable | PllEAuxPllreSel));
+
+            constexpr u32 MiscClearMask = PllEMiscPts | PllEMiscLockEnable | PllEMiscIddqSwValue | PllEMiscIddqSwCtrl;
+            WritePllReg(misc_reg, (ReadCarReg(misc_reg) & ~MiscClearMask) | PllEMiscPts | PllEMiscLockEnable | PllEMiscIddqSwCtrl);
+            SleepUs(4);
+
+            constexpr u32 SsBypassMask = PllESsCntlBypassSs | PllESsCntlInterpReset | PllESsCntlSscByp;
+            WriteCarReg(CLK_RST_CONTROLLER_PLLE_SS_CNTL, ReadCarReg(CLK_RST_CONTROLLER_PLLE_SS_CNTL) | SsBypassMask);
+
+            const u32 new_base = SetPllDivs(info, base, divp, divn, divm);
+            WritePllReg(info.base_reg, new_base);
+            WritePllReg(info.base_reg, new_base | BIT(info.enable_bit));
+            WaitPllLock(info, misc_reg, BIT(info.lock_bit));
+
+            const u32 ss_cntl = (ReadCarReg(CLK_RST_CONTROLLER_PLLE_SS_CNTL) & ~PllESsCntlCoefficientsMask) | info.param->misc_init;
+            WritePllReg(CLK_RST_CONTROLLER_PLLE_SS_CNTL, ss_cntl);
+            WritePllReg(CLK_RST_CONTROLLER_PLLE_SS_CNTL, ss_cntl & ~PllESsCntlBypassSs);
+            WritePllReg(CLK_RST_CONTROLLER_PLLE_SS_CNTL, ss_cntl & ~(PllESsCntlBypassSs | PllESsCntlSscByp));
+            WritePllReg(CLK_RST_CONTROLLER_PLLE_SS_CNTL, ss_cntl & ~SsBypassMask);
+
+            return true;
+        }
+
+    }
+
+    namespace impl {
+
+        void SetupPllCnT210(const ClkPllInfo &info) {
+            for (size_t i = 0; i < std::size(PllCnMiscDefaults); ++i) {
+                WriteCarReg(info.misc_regs[i], PllCnMiscDefaults[i]);
+            }
+            FlushPllReg(info.misc_regs[3]);
+
+            g_pll_setup_done[GetPllIndex(info)] = true;
+        }
+
+        void SetupPllCnT210B01(const ClkPllInfo &info) {
+            SetupPllCnT210(info);
+        }
+
+        void SetupPllAT210(const ClkPllInfo &info) {
+            WriteCarReg(info.misc_regs[0], PllAMisc0DefaultT210);
+            WriteCarReg(info.misc_regs[2], PllAMisc2Default);
+            FlushPllReg(info.misc_regs[2]);
+
+            g_pll_setup_done[GetPllIndex(info)] = true;
+        }
+
+        void SetupPllAT210B01(const ClkPllInfo &info) {
+            WriteCarReg(info.misc_regs[0], PllAMisc0DefaultT210B01);
+            WriteCarReg(info.misc_regs[2], PllAMisc2Default);
+            FlushPllReg(info.misc_regs[2]);
+
+            g_pll_setup_done[GetPllIndex(info)] = true;
+        }
+
+        void SetupPllDT210(const ClkPllInfo &info) {
+            SetupPllD(info, PllDMisc1DefaultT210);
+        }
+
+        void SetupPllDT210B01(const ClkPllInfo &info) {
+            SetupPllD(info, 0);
+        }
+
+        void SetupPllDssT210(const ClkPllInfo &info) {
+            SetupPllDss(info, PllDssMisc0DefaultT210, PllDpMisc2DefaultT210, PllDpMisc3DefaultT210);
+        }
+
+        void SetupPllDssT210B01(const ClkPllInfo &info) {
+            SetupPllDss(info, PllDssMisc0Default, PllDpMisc2DefaultT210B01, PllDpMisc3DefaultT210B01);
+        }
+
+        void SetupPllRefET210(const ClkPllInfo &info) {
+            WriteCarReg(info.misc_regs[0], PllRefEMisc0Default);
+            FlushPllReg(info.misc_regs[0]);
+
+            g_pll_setup_done[GetPllIndex(info)] = true;
+        }
+
+        void SetupPllRefET210B01(const ClkPllInfo &info) {
+            WriteCarReg(info.base_reg, ReadCarReg(info.base_reg) & ~PllRefEBaseClearT210B01);
+            SetupPllRefET210(info);
+        }
+
+        void SetupPllUT210(const ClkPllInfo &info) {
+            WriteCarReg(info.misc_regs[0], PllUMisc0Default);
+            WriteCarReg(info.misc_regs[1], 0);
+            FlushPllReg(info.misc_regs[1]);
+
+            g_pll_setup_done[GetPllIndex(info)] = true;
+        }
+
+        void SetupPllUT210B01(const ClkPllInfo &info) {
+            SetupPllUT210(info);
+        }
 
     }
 
     void InitializePll(bool is_mariko) {
+        if (!GetNvSettingInteger(std::addressof(g_usb_plls_hw_ctrl), "NV_USB_PLLS_HW_CTRL")) {
+            g_usb_plls_hw_ctrl = 1;
+        }
+
         g_clk_pll_info_table = is_mariko ? impl::PllInfoTableT210B01 : impl::PllInfoTableT210;
 
         g_pll_div_table[std::size(g_pll_div_table) - 1] = is_mariko ? 31 : 32;
@@ -101,7 +944,7 @@ namespace ams::pcv::clkrst {
 
         const ClkPllInfo &info = g_clk_pll_info_table[pll_index];
 
-        if (const ClkPllSdm *sdm = info.sdm; sdm != nullptr && (sdm->lock_mask & ~ReadCarReg(info.misc_regs[sdm->lock_reg_idx])) == 0) {
+        if (const ClkPllSdm *sdm = info.sdm; sdm != nullptr && (sdm->en_mask & ~ReadCarReg(info.misc_regs[sdm->en_reg_idx])) == 0) {
             AMS_ABORT_UNLESS(p < (shift_pdiv ? std::size(PllDivTablePow2) : std::size(g_pll_div_table)));
 
             const u32 m_pdiv   = (m * (shift_pdiv ? PllDivTablePow2[p] : g_pll_div_table[p])) << SdmShift;
@@ -132,6 +975,86 @@ namespace ams::pcv::clkrst {
         const bool enable = (reg & (1u << info.enable_bit)) != 0;
 
         return CalcPllFreq(pll_index, ref_khz, m, n, p, bypass, enable, shift_pdiv);
+    }
+
+    void ConfigurePllOut(const ClkPllInfo &info, u32 ratio) {
+        const u32 enable_bits = (1u << info.out_clken_bit) | (1u << info.out_rstn_bit);
+
+        u32 reg = ReadCarReg(info.out_reg);
+        u32 new_reg = (reg & ~info.ratio_mask) | ((ratio << info.ratio_shift) & info.ratio_mask);
+        if (new_reg != reg) {
+            WriteClkReg(info.out_reg, new_reg);
+        }
+
+        reg = ReadCarReg(info.out_reg);
+        new_reg = reg | enable_bits;
+        if (new_reg != reg) {
+            WriteClkReg(info.out_reg, new_reg);
+        }
+    }
+
+    bool GetNSetPllConfigParam(const ClkPllInfo &info, u32 ref_khz, u32 target_khz, u32 flags) {
+        if (!IsValidPllType(info.type)) {
+            return false;
+        }
+
+        if (info.type == ClkPllType_PllOut) {
+            return ConfigurePllOutRatio(info, ref_khz, target_khz);
+        }
+
+        AMS_ABORT_UNLESS((info.flags & (PllInfoFlag_PllM | PllInfoFlag_PllMB)) == 0);
+
+        ClkPllCfg cfg;
+        u32 divp;
+        if (!GetPllConfig(info, ref_khz, target_khz, cfg, divp)) {
+            return false;
+        }
+
+        if ((info.flags & PllInfoFlag_PllX) != 0) {
+            AMS_ABORT("TODO: PLLX");
+        }
+
+        if ((info.flags & (PllInfoFlag_PllC | PllInfoFlag_PllC2 | PllInfoFlag_PllC3 | PllInfoFlag_PllA1)) != 0) {
+            return ConfigurePllCn(info, divp, cfg.n, cfg.m, flags);
+        }
+
+        if ((info.flags & PllInfoFlag_PllA) != 0) {
+            return ConfigurePllA(info, divp, cfg.n, cfg.m, cfg.sdm);
+        }
+
+        if ((info.flags & PllInfoFlag_PllD) != 0) {
+            return ConfigurePllD(info, divp, cfg.n, cfg.m, cfg.sdm, flags);
+        }
+
+        if ((info.flags & (PllInfoFlag_PllD2 | PllInfoFlag_PllDP)) != 0) {
+            return ConfigurePllDss(info, divp, cfg.n, cfg.m, cfg.sdm);
+        }
+
+        if ((info.flags & PllInfoFlag_PllC4) != 0) {
+            return ConfigurePllDss(info, divp, cfg.n, cfg.m, 0);
+        }
+
+        if ((info.flags & PllInfoFlag_PllP) != 0) {
+            return true;
+        }
+
+        if ((info.flags & PllInfoFlag_PllRefE) != 0) {
+            return ConfigurePllRefE(info, divp, cfg.n, cfg.m);
+        }
+
+        if ((info.flags & PllInfoFlag_PllU) != 0) {
+            return ConfigurePllU(info, divp, cfg.n, cfg.m);
+        }
+
+        if ((info.flags & PllInfoFlag_UtmiPll) != 0) {
+            return ConfigureUtmiPll(info, divp, cfg.n, cfg.m);
+        }
+
+        if ((info.flags & PllInfoFlag_PllE) != 0) {
+            return ConfigurePllE(info, divp, cfg.n, cfg.m, flags);
+        }
+
+        return false;
     }
 
 }

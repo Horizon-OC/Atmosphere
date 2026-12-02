@@ -34,6 +34,11 @@ namespace ams::pcv {
             const char *code_name;
             FormFactor form_factor;
             rgltr::RegulatorVariant regulator_variant;
+            bool pwr_good_override_enable;
+            s32 osc_prepwr_us;
+            s32 osc_postpwr_us;
+            s32 pwrgood_us;
+            s32 wake_delay_us;
         };
 
         BoardInfo &GetBoardInfo();

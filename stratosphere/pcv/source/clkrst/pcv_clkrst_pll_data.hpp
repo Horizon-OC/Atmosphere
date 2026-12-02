@@ -22,6 +22,19 @@ namespace ams::pcv::clkrst {
 
     namespace impl {
 
+        void SetupPllCnT210(const ClkPllInfo &info);
+        void SetupPllCnT210B01(const ClkPllInfo &info);
+        void SetupPllAT210(const ClkPllInfo &info);
+        void SetupPllAT210B01(const ClkPllInfo &info);
+        void SetupPllDT210(const ClkPllInfo &info);
+        void SetupPllDT210B01(const ClkPllInfo &info);
+        void SetupPllDssT210(const ClkPllInfo &info);
+        void SetupPllDssT210B01(const ClkPllInfo &info);
+        void SetupPllRefET210(const ClkPllInfo &info);
+        void SetupPllRefET210B01(const ClkPllInfo &info);
+        void SetupPllUT210(const ClkPllInfo &info);
+        void SetupPllUT210B01(const ClkPllInfo &info);
+
         #include "pcv_clkrst_pll_data.inc"
 
         static_assert(std::size(PllInfoTableT210) == std::size(PllInfoTableT210B01));

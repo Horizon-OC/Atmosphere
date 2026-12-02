@@ -15,6 +15,7 @@
  */
 #pragma once
 #include <stratosphere.hpp>
+#include "pcv_clkrst_pll.hpp"
 
 namespace ams::pcv::clkrst {
 
@@ -78,6 +79,11 @@ namespace ams::pcv::clkrst {
         u64  unk_20;
     };
 
+    enum ClkSclkSource : u32 {
+        ClkSclkSource_PllC4Out = 0x2,
+        ClkSclkSource_Pllp     = 0x3,
+    };
+
     extern ClkSourceNode g_clk_source_node_table[ClkSourceId_Count];
 
     ClkSourceNode &GetSourceNode(ClkSourceId id);
@@ -86,5 +92,7 @@ namespace ams::pcv::clkrst {
     u32  GetNodeFreq(ClkSourceId id);
 
     void ReloadSourceClocks();
+    void ReloadPllxSourceClock();
+    void ReloadPllCnSourceClock(const ClkPllInfo &pll);
 
 }

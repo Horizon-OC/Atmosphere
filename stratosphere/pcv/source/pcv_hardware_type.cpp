@@ -44,52 +44,103 @@ namespace ams::pcv {
             constinit BoardInfo g_board_info_table[] = {
                 /* Copper */
                 {
-                    .code_name         = "nx-abcb", /* Unk */
-                    .form_factor       = FormFactor_Console,
-                    .regulator_variant = rgltr::RegulatorVariant_Erista_Max77621,
+                    .code_name                = "nx-abcb", /* Unk */
+                    .form_factor              = FormFactor_Console,
+                    .regulator_variant        = rgltr::RegulatorVariant_Erista_Max77621,
+                    .pwr_good_override_enable = true,
+                    .osc_prepwr_us            = 0,
+                    .osc_postpwr_us           = 13100,
+                    .pwrgood_us               = 7800,
+                    .wake_delay_us            = 44160,
+
                 }, {
                     /* Unk */
-                    .code_name         = "nx-abca2", /* nx-odin */
-                    .form_factor       = FormFactor_Standard,
-                    .regulator_variant = rgltr::RegulatorVariant_Erista_Max77621,
+                    .code_name                = "nx-abca2", /* nx-odin */
+                    .form_factor              = FormFactor_Standard,
+                    .regulator_variant        = rgltr::RegulatorVariant_Erista_Max77621,
+                    .pwr_good_override_enable = true,
+                    .osc_prepwr_us            = 0,
+                    .osc_postpwr_us           = 13100,
+                    .pwrgood_us               = 7800,
+                    .wake_delay_us            = 44160,
                 }, {
                     /* Calcio. */
-                    .code_name         = "nx-abcb", /* Unk */
-                    .form_factor       = FormFactor_Console,
-                    .regulator_variant = rgltr::RegulatorVariant_Mariko_Max77812_B,
+                    .code_name                = "nx-abcb", /* Unk */
+                    .form_factor              = FormFactor_Console,
+                    .regulator_variant        = rgltr::RegulatorVariant_Mariko_Max77812_B,
+                    .pwr_good_override_enable = true,
+                    .osc_prepwr_us            = 0,
+                    .osc_postpwr_us           = 13100,
+                    .pwrgood_us               = 7800,
+                    .wake_delay_us            = 44160,
                 }, {
                     /* Hoag */
-                    .code_name         = "nx-abcc", /* nx-vali */
-                    .form_factor       = FormFactor_Handheld,
-                    .regulator_variant = rgltr::RegulatorVariant_Mariko_Max77812_B,
+                    .code_name                = "nx-abcc", /* nx-vali */
+                    .form_factor              = FormFactor_Handheld,
+                    .regulator_variant        = rgltr::RegulatorVariant_Mariko_Max77812_B,
+                    .pwr_good_override_enable = true,
+                    .osc_prepwr_us            = 0,
+                    .osc_postpwr_us           = 13100,
+                    .pwrgood_us               = 7800,
+                    .wake_delay_us            = 44160,
                 }, {
                     /* Aula */
-                    .code_name         = "nx-abcd", /* nx-fric */
-                    .form_factor       = FormFactor_Standard,
-                    .regulator_variant = rgltr::RegulatorVariant_Mariko_Max77812_B,
+                    .code_name                = "nx-abcd", /* nx-fric */
+                    .form_factor              = FormFactor_Standard,
+                    .regulator_variant        = rgltr::RegulatorVariant_Mariko_Max77812_B,
+                    .pwr_good_override_enable = true,
+                    .osc_prepwr_us            = 0,
+                    .osc_postpwr_us           = 13100,
+                    .pwrgood_us               = 7800,
+                    .wake_delay_us            = 44160,
                 }, {
                     /* Iowa */
-                    .code_name         = "nx-abca2", /* nx-odin2/Modin */
-                    .form_factor       = FormFactor_Standard,
-                    .regulator_variant = rgltr::RegulatorVariant_Mariko_Max77812_B,
+                    .code_name                = "nx-abca2", /* nx-odin2/Modin */
+                    .form_factor              = FormFactor_Standard,
+                    .regulator_variant        = rgltr::RegulatorVariant_Mariko_Max77812_B,
+                    .pwr_good_override_enable = true,
+                    .osc_prepwr_us            = 0,
+                    .osc_postpwr_us           = 13100,
+                    .pwrgood_us               = 7800,
+                    .wake_delay_us            = 44160,
                 }, {
                     /* Calcio */
-                    .code_name         = "nx-abcb", /* ? */
-                    .form_factor       = FormFactor_Console,
-                    .regulator_variant = rgltr::RegulatorVariant_Mariko_Max77812_A,
+                    .code_name                = "nx-abcb", /* ? */
+                    .form_factor              = FormFactor_Console,
+                    .regulator_variant        = rgltr::RegulatorVariant_Mariko_Max77812_A,
+                    .pwr_good_override_enable = true,
+                    .osc_prepwr_us            = 0,
+                    .osc_postpwr_us           = 13100,
+                    .pwrgood_us               = 7800,
+                    .wake_delay_us            = 44160,
                 }, {
-                    .code_name         = "nx-abcc", /* nx-vali */
-                    .form_factor       = FormFactor_Handheld,
-                    .regulator_variant = rgltr::RegulatorVariant_Mariko_Max77812_A,
+                    .code_name                = "nx-abcc", /* nx-vali */
+                    .form_factor              = FormFactor_Handheld,
+                    .regulator_variant        = rgltr::RegulatorVariant_Mariko_Max77812_A,
+                    .pwr_good_override_enable = true,
+                    .osc_prepwr_us            = 0,
+                    .osc_postpwr_us           = 13100,
+                    .pwrgood_us               = 7800,
+                    .wake_delay_us            = 44160,
                 }, {
-                    .code_name         = "nx-abcd", /* nx-fric */
-                    .form_factor       = FormFactor_Standard,
-                    .regulator_variant = rgltr::RegulatorVariant_Mariko_Max77812_A,
+                    .code_name                = "nx-abcd", /* nx-fric */
+                    .form_factor              = FormFactor_Standard,
+                    .regulator_variant        = rgltr::RegulatorVariant_Mariko_Max77812_A,
+                    .pwr_good_override_enable = true,
+                    .osc_prepwr_us            = 0,
+                    .osc_postpwr_us           = 13100,
+                    .pwrgood_us               = 7800,
+                    .wake_delay_us            = 44160,
                 }, {
                     /* Iowa */
-                    .code_name         = "nx-abca2", /* nx-odin2 */
-                    .form_factor       = FormFactor_Standard,
-                    .regulator_variant = rgltr::RegulatorVariant_Mariko_Max77812_A,
+                    .code_name                = "nx-abca2", /* nx-odin2 */
+                    .form_factor              = FormFactor_Standard,
+                    .regulator_variant        = rgltr::RegulatorVariant_Mariko_Max77812_A,
+                    .pwr_good_override_enable = true,
+                    .osc_prepwr_us            = 0,
+                    .osc_postpwr_us           = 13100,
+                    .pwrgood_us               = 7800,
+                    .wake_delay_us            = 44160,
                 },
             };
 

@@ -25,19 +25,18 @@ namespace ams::pcv::clkrst {
         #include "pcv_clkrst_device_info_data.inc"
 
         static_assert(std::size(ClkDeviceRegInfoTableT210) == std::size(ClkDeviceRegInfoTableT210B01));
+        static_assert(std::size(ClkDeviceRegInfoTableT210) == ClkDeviceRegInfoCount);
 
         constexpr size_t Sor1DeviceIndex = FindIndexByName(ClkDeviceRegInfoTableT210, "SOR1");
         static_assert(Sor1DeviceIndex < std::size(ClkDeviceRegInfoTableT210));
         static_assert(Sor1DeviceIndex == FindIndexByName(ClkDeviceRegInfoTableT210B01, "SOR1"));
 
-        constinit u32 g_device_max_freq_khz[std::size(ClkDeviceRegInfoTableT210)] = {};
-
         inline bool UsesSor1Dp(const BoardInfo &board) {
             return board.form_factor == FormFactor_Standard;
         }
 
-        constinit ClkSystemInfo          *g_clk_system_info_table     = nullptr;
-        constinit const ClkDeviceRegInfo *g_clk_device_reg_info_table = nullptr;
+        constinit ClkSystemInfo    *g_clk_system_info_table = nullptr;
+        constinit ClkDeviceRegInfo  g_clk_device_reg_info_table[ClkDeviceRegInfoCount] = {};
 
     }
 
@@ -45,33 +44,23 @@ namespace ams::pcv::clkrst {
         return g_clk_system_info_table;
     }
 
-    const ClkDeviceRegInfo *GetClkDeviceRegInfoTable() {
+    ClkDeviceRegInfo *GetClkDeviceRegInfoTable() {
         return g_clk_device_reg_info_table;
     }
 
     void InitializeDeviceInfo(bool is_mariko) {
-        g_clk_system_info_table     = is_mariko ? ClkSystemInfoTableT210B01     : ClkSystemInfoTableT210;
-        g_clk_device_reg_info_table = is_mariko ? ClkDeviceRegInfoTableT210B01  : ClkDeviceRegInfoTableT210;
+        g_clk_system_info_table = is_mariko ? ClkSystemInfoTableT210B01 : ClkSystemInfoTableT210;
 
-        /* Apply max frequencies. */
-        const ClkDeviceRegInfo *table = g_clk_device_reg_info_table;
-
-        for (size_t i = 0; i < std::size(g_device_max_freq_khz); ++i) {
-            g_device_max_freq_khz[i] = table[i].max_freq_khz;
-        }
+        const ClkDeviceRegInfo *table = is_mariko ? ClkDeviceRegInfoTableT210B01 : ClkDeviceRegInfoTableT210;
+        std::copy(table, table + ClkDeviceRegInfoCount, g_clk_device_reg_info_table);
 
         constexpr u32 Sor1DpMaxFreqKhz = 540000;
 
         /* Lite, calcio and copper use dp, so a lower freq is needed. */
         if (UsesSor1Dp(GetBoardInfo())) {
-            g_device_max_freq_khz[Sor1DeviceIndex] = std::min(g_device_max_freq_khz[Sor1DeviceIndex], Sor1DpMaxFreqKhz);
+            ClkDeviceRegInfo &sor1 = g_clk_device_reg_info_table[Sor1DeviceIndex];
+            sor1.max_freq_khz = std::min(sor1.max_freq_khz, Sor1DpMaxFreqKhz);
         }
-    }
-
-    u32 GetDeviceMaxFreqKhz(size_t device_index) {
-        AMS_ABORT_UNLESS(device_index < std::size(g_device_max_freq_khz));
-
-        return g_device_max_freq_khz[device_index];
     }
 
 }

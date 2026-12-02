@@ -17,7 +17,7 @@
 #include "../pcv_hardware_type.hpp"
 #include "pcv_clkrst_car.hpp"
 #include "pcv_clkrst_pll_data.hpp"
-#include "pcv_clkrst_source.hpp"
+#include "pcv_clkrst_pll_source.hpp"
 
 namespace ams::pcv::clkrst {
 
@@ -55,7 +55,6 @@ namespace ams::pcv::clkrst {
             u32 enable_mask;
         };
 
-        constexpr PllBaseLayout PllcBaseLayout    = { .divn_shift = 10, .divp_shift = 20, .divp_mask = PllDivPMask, .bypass_mask = PllBaseBypass, .enable_mask = PllBaseEnable };
         constexpr PllBaseLayout PllmBaseLayout    = { .divn_shift = 8,  .divp_shift = 20, .divp_mask = PllDivPMask, .bypass_mask = 0,             .enable_mask = PllBaseEnable };
         constexpr PllBaseLayout PlldBaseLayout    = { .divn_shift = 11, .divp_shift = 20, .divp_mask = 0x7,         .bypass_mask = PllBaseBypass, .enable_mask = PllBaseEnable };
         constexpr PllBaseLayout Plld2BaseLayout   = { .divn_shift = 8,  .divp_shift = 19, .divp_mask = PllDivPMask, .bypass_mask = PllBaseBypass, .enable_mask = PllBaseEnable };
@@ -65,8 +64,6 @@ namespace ams::pcv::clkrst {
         constexpr PllBaseLayout PlldpBaseLayout   = { .divn_shift = 8,  .divp_shift = 19, .divp_mask = PllDivPMask, .bypass_mask = PllBaseBypass, .enable_mask = PllBaseEnable };
         constexpr PllBaseLayout Pllc4BaseLayout   = { .divn_shift = 8,  .divp_shift = 19, .divp_mask = PllDivPMask, .bypass_mask = PllBaseBypass, .enable_mask = PllBaseEnable };
         constexpr PllBaseLayout PllaBaseLayout    = { .divn_shift = 8,  .divp_shift = 20, .divp_mask = PllDivPMask, .bypass_mask = PllBaseBypass, .enable_mask = PllBaseEnable };
-        constexpr PllBaseLayout Plla1BaseLayout   = { .divn_shift = 10, .divp_shift = 20, .divp_mask = PllDivPMask, .bypass_mask = PllBaseBypass, .enable_mask = PllBaseEnable };
-
         constexpr u32 PllpBaseDivMBit0 = BIT(0);
 
         constexpr u32 PllOut1Enable     = BIT(0) | BIT(1);
@@ -152,6 +149,44 @@ namespace ams::pcv::clkrst {
             bool enable;
         };
 
+        inline bool IsFixedRate(u32 flags ) {
+            return (flags & PllInfoFlag_FixedRate) != 0;
+        }
+
+        constinit bool g_pll_node_reloaded = false;
+
+        constexpr size_t PllCount = std::size(impl::PllInfoTableT210);
+
+        struct PllCnReload {
+            PllInfoFlag flag;
+            size_t pll_index;
+            ClkSourceId node;
+        };
+
+        constexpr PllCnReload PllCnReloads[] = {
+            { PllInfoFlag_PllC,  FindPllIndex("PLLC0"), ClkSourceId_PllC0 },
+            { PllInfoFlag_PllC2, FindPllIndex("PLLC2"), ClkSourceId_PllC2 },
+            { PllInfoFlag_PllC3, FindPllIndex("PLLC3"), ClkSourceId_PllC3 },
+            { PllInfoFlag_PllA1, FindPllIndex("PLLA1"), ClkSourceId_PllA1 },
+        };
+
+        constexpr auto PllParentSources = [] {
+            std::array<ClkSourceId, PllCount> parents = {};
+            parents.fill(ClkSourceId_PllRef);
+
+            parents[FindPllIndex("PLLC1")]    = ClkSourceId_PllC0;
+            parents[FindPllIndex("PLLC43")]   = ClkSourceId_PllC40;
+            parents[FindPllIndex("PLLP3")]    = ClkSourceId_PllP0;
+            parents[FindPllIndex("PLLP4")]    = ClkSourceId_PllP0;
+            parents[FindPllIndex("PLLP5")]    = ClkSourceId_PllP0;
+            parents[FindPllIndex("PLLA0")]    = ClkSourceId_PllA;
+            parents[FindPllIndex("PLLREFE1")] = ClkSourceId_PllREFEv;
+            parents[FindPllIndex("PLLU1")]    = ClkSourceId_PllU0;
+            parents[FindPllIndex("PLLU2")]    = ClkSourceId_PllU0;
+
+            return parents;
+        }();
+
         PllBaseValues ReadPllBase(u32 reg_offset, const PllBaseLayout &layout) {
             const u32 value = ReadCarReg(reg_offset);
 
@@ -204,17 +239,18 @@ namespace ams::pcv::clkrst {
             SetNodeFreq(ClkSourceId_UsbTrk, CalcFreqFromDivider71(OscFreqKhz, usb2_hsic_trk & ClkSourceDivisorMask, false, true));
         }
 
+        void ReloadPllC1() {
+            const u32 pllc_out = ReadCarReg(CLK_RST_CONTROLLER_PLLC_OUT);
+            const u32 ratio    = (pllc_out >> PllOut1RatioShift) & PllOut1RatioMask;
+            SetNodeFreq(ClkSourceId_PllC1, CalcFreqFromDivider71(GetNodeFreq(ClkSourceId_PllC0), ratio, (pllc_out & PllOutBypass) != 0, (pllc_out & PllOut1Enable) == PllOut1Enable));
+        }
+
         void ReloadPllC(u32 pll_ref_khz) {
-            SetNodeFreq(ClkSourceId_PllC0, CalcSimplePllFreq(pll_ref_khz, ReadPllBase(CLK_RST_CONTROLLER_PLLC_BASE, PllcBaseLayout)));
+            SetNodeFreq(ClkSourceId_PllC0, ReadPllFreq(FindPllIndex("PLLC0"), pll_ref_khz, true, false));
+            ReloadPllC1();
 
-            {
-                const u32 pllc_out = ReadCarReg(CLK_RST_CONTROLLER_PLLC_OUT);
-                const u32 ratio    = (pllc_out >> PllOut1RatioShift) & PllOut1RatioMask;
-                SetNodeFreq(ClkSourceId_PllC1, CalcFreqFromDivider71(GetNodeFreq(ClkSourceId_PllC0), ratio, (pllc_out & PllOutBypass) != 0, (pllc_out & PllOut1Enable) == PllOut1Enable));
-            }
-
-            SetNodeFreq(ClkSourceId_PllC2, CalcSimplePllFreq(pll_ref_khz, ReadPllBase(CLK_RST_CONTROLLER_PLLC2_BASE, PllcBaseLayout)));
-            SetNodeFreq(ClkSourceId_PllC3, CalcSimplePllFreq(pll_ref_khz, ReadPllBase(CLK_RST_CONTROLLER_PLLC3_BASE, PllcBaseLayout)));
+            SetNodeFreq(ClkSourceId_PllC2, ReadPllFreq(FindPllIndex("PLLC2"), pll_ref_khz, true, false));
+            SetNodeFreq(ClkSourceId_PllC3, ReadPllFreq(FindPllIndex("PLLC3"), pll_ref_khz, true, false));
         }
 
         void ReloadPllM(u32 pll_ref_khz) {
@@ -335,7 +371,7 @@ namespace ams::pcv::clkrst {
                 SetNodeFreq(ClkSourceId_PllA0, CalcFreqFromDivider71(GetNodeFreq(ClkSourceId_PllA), ratio, false, (plla_out & PllOut1Enable) == PllOut1Enable));
             }
 
-            SetNodeFreq(ClkSourceId_PllA1, CalcSimplePllFreq(pll_ref_khz, ReadPllBase(CLK_RST_CONTROLLER_PLLA1_BASE, Plla1BaseLayout)));
+            SetNodeFreq(ClkSourceId_PllA1, ReadPllFreq(FindPllIndex("PLLA1"), pll_ref_khz, true, false));
         }
 
         void ReloadUtmiPll(u32 pll_ref_khz) {
@@ -480,6 +516,70 @@ namespace ams::pcv::clkrst {
         ReloadAclk(source_shift);
 
         /* Get therapy. */
+    }
+
+    void ReloadPllxSourceClock() {
+        const u32 pll_ref_khz = GetNodeFreq(ClkSourceId_PllRef);
+        SetNodeFreq(ClkSourceId_PllX0, ReadPllFreq(FindPllIndex("PLLX0"), pll_ref_khz, true, false));
+    }
+
+    void ReloadPllCnSourceClock(const ClkPllInfo &pll) {
+        for (const auto &reload : PllCnReloads) {
+            if ((pll.flags & reload.flag) == 0) {
+                continue;
+            }
+
+            g_pll_node_reloaded = true;
+
+            SetNodeFreq(reload.node, ReadPllFreq(reload.pll_index, GetNodeFreq(ClkSourceId_PllRef), true, false));
+            if (reload.node == ClkSourceId_PllC0) {
+                ReloadPllC1();
+            }
+
+            return;
+        }
+    }
+
+    bool SetPllClockSrcFreq(size_t pll_index, u32 freq_khz, u32 flags) {
+        constexpr size_t GpuIndex   = FindPllIndex("GPU");
+        constexpr size_t Pllx0Index = FindPllIndex("PLLX0");
+
+        AMS_ABORT_UNLESS(pll_index < PllCount);
+
+        if (static_cast<s32>(freq_khz) <= 0) {
+            return false;
+        }
+
+        if (pll_index == GpuIndex || pll_index == Pllx0Index) {
+            AMS_ABORT("TODO");
+        }
+
+        const ClkPllInfo &pll = GetPllInfoTable()[pll_index];
+
+        if (!IsValidPllType(pll.type)) {
+            return false;
+        }
+
+        /* Don't chnage frequency on fixed rates. */
+        if (IsFixedRate(pll.flags)) {
+            return false;
+        }
+
+        const u32 ref_khz    = GetNodeFreq(PllParentSources[pll_index]);
+        const u32 target_khz = std::min(freq_khz, pll.param->max_freq / 1000);
+
+        g_pll_node_reloaded = false;
+
+        /* Configure pll */
+        if (!GetNSetPllConfigParam(pll, ref_khz, target_khz, flags)) {
+            return false;
+        }
+
+        if (!g_pll_node_reloaded) {
+            ReloadSourceClocks();
+        }
+
+        return true;
     }
 
 }
