@@ -32,34 +32,6 @@ namespace ams::pcv::rgltr {
 
         /* NOTE: Nvidia may return failure on all IsRegulatorOpen here, but the caller allows this specific function to fail and just returns ResultSuccess. */
 
-        Result SetVoltageImpl(u32 idx, u32 micro_volts) {
-            if (!IsRegulatorOpen(idx)) {
-                R_SUCCEED();
-            }
-
-            Regulator &regulator = GetRegulator(idx);
-            switch (regulator.type) {
-                case PmicType_Main:        R_RETURN(SetVoltageMax77620(idx, micro_volts));
-                case PmicType_Erista_Dvfs: R_RETURN(SetVoltageMax77621(idx, micro_volts));
-                case PmicType_Mariko_Dvfs: R_RETURN(SetVoltageMax77812Reg(idx, micro_volts, regulator.use_vout_d ? regulator.vout_d_reg : regulator.vout_reg));
-                default:                   AMS_ABORT();
-            }
-        }
-
-        Result GetVoltageImpl(u32 idx, u32 &micro_volts) {
-            if (!IsRegulatorOpen(idx)) {
-                R_SUCCEED();
-            }
-
-            Regulator &regulator = GetRegulator(idx);
-            switch (regulator.type) {
-                case PmicType_Main:        R_RETURN(GetVoltageMax77620(idx, micro_volts));
-                case PmicType_Erista_Dvfs: R_RETURN(GetVoltageMax77621(idx, micro_volts));
-                case PmicType_Mariko_Dvfs: R_RETURN(GetVoltageMax77812(idx, micro_volts));
-                default:                   AMS_ABORT();
-            }
-        }
-
         u32 GetCachedVoltageImpl(u32 idx) {
             if (!IsRegulatorOpen(idx)) {
                 return -1;
@@ -84,48 +56,6 @@ namespace ams::pcv::rgltr {
                 case PmicType_Main:        return GetVoltageRangeMax77620(idx, min_uv, max_uv, step_uv);
                 case PmicType_Erista_Dvfs:
                 case PmicType_Mariko_Dvfs: return GetVoltageRangeDvfsPmic(idx, min_uv, max_uv, step_uv);
-                default:                   AMS_ABORT();
-            }
-        }
-
-        Result EnablePowerDomainImpl(u32 idx) {
-            if (!IsRegulatorOpen(idx)) {
-                R_SUCCEED();
-            }
-
-            Regulator &regulator = GetRegulator(idx);
-            switch (regulator.type) {
-                case PmicType_Main:        R_RETURN(EnableMax77620(idx));
-                case PmicType_Erista_Dvfs: R_RETURN(EnableMax77621(idx));
-                case PmicType_Mariko_Dvfs: R_RETURN(EnableMax77812(idx));
-                default:                   AMS_ABORT();
-            }
-        }
-
-        Result IsPowerDomainEnabledImpl(u32 idx, bool &enabled) {
-            if (!IsRegulatorOpen(idx)) {
-                R_SUCCEED();
-            }
-
-            Regulator &regulator = GetRegulator(idx);
-            switch (regulator.type) {
-                case PmicType_Main:        R_RETURN(IsEnabledMax77620(idx, enabled));
-                case PmicType_Erista_Dvfs: R_RETURN(IsEnabledMax77621(idx, enabled));
-                case PmicType_Mariko_Dvfs: R_RETURN(IsEnabledMax77812(idx, enabled));
-                default:                   AMS_ABORT();
-            }
-        }
-
-        Result DisablePowerDomainImpl(u32 idx) {
-            if (!IsRegulatorOpen(idx)) {
-                R_SUCCEED();
-            }
-
-            Regulator &regulator = GetRegulator(idx);
-            switch (regulator.type) {
-                case PmicType_Main:        R_RETURN(DisableMax77620(idx));
-                case PmicType_Erista_Dvfs: R_RETURN(DisableMax77621(idx));
-                case PmicType_Mariko_Dvfs: R_RETURN(DisableMax77812(idx));
                 default:                   AMS_ABORT();
             }
         }
@@ -161,6 +91,77 @@ namespace ams::pcv::rgltr {
         }
 
     }
+
+    Result EnablePowerDomainImpl(u32 idx) {
+        if (!IsRegulatorOpen(idx)) {
+            R_SUCCEED();
+        }
+
+        Regulator &regulator = GetRegulator(idx);
+        switch (regulator.type) {
+            case PmicType_Main:        R_RETURN(EnableMax77620(idx));
+            case PmicType_Erista_Dvfs: R_RETURN(EnableMax77621(idx));
+            case PmicType_Mariko_Dvfs: R_RETURN(EnableMax77812(idx));
+            default:                   AMS_ABORT();
+        }
+    }
+
+    Result IsPowerDomainEnabledImpl(u32 idx, bool &enabled) {
+        if (!IsRegulatorOpen(idx)) {
+            R_SUCCEED();
+        }
+
+        Regulator &regulator = GetRegulator(idx);
+        switch (regulator.type) {
+            case PmicType_Main:        R_RETURN(IsEnabledMax77620(idx, enabled));
+            case PmicType_Erista_Dvfs: R_RETURN(IsEnabledMax77621(idx, enabled));
+            case PmicType_Mariko_Dvfs: R_RETURN(IsEnabledMax77812(idx, enabled));
+            default:                   AMS_ABORT();
+        }
+    }
+
+    Result DisablePowerDomainImpl(u32 idx) {
+        if (!IsRegulatorOpen(idx)) {
+            R_SUCCEED();
+        }
+
+        Regulator &regulator = GetRegulator(idx);
+        switch (regulator.type) {
+            case PmicType_Main:        R_RETURN(DisableMax77620(idx));
+            case PmicType_Erista_Dvfs: R_RETURN(DisableMax77621(idx));
+            case PmicType_Mariko_Dvfs: R_RETURN(DisableMax77812(idx));
+            default:                   AMS_ABORT();
+        }
+    }
+
+    Result SetVoltageImpl(u32 idx, u32 micro_volts) {
+        if (!IsRegulatorOpen(idx)) {
+            R_SUCCEED();
+        }
+
+        Regulator &regulator = GetRegulator(idx);
+        switch (regulator.type) {
+            case PmicType_Main:        R_RETURN(SetVoltageMax77620(idx, micro_volts));
+            case PmicType_Erista_Dvfs: R_RETURN(SetVoltageMax77621(idx, micro_volts));
+            case PmicType_Mariko_Dvfs: R_RETURN(SetVoltageMax77812Reg(idx, micro_volts, regulator.use_vout_d ? regulator.vout_d_reg : regulator.vout_reg));
+            default:                   AMS_ABORT();
+        }
+    }
+
+    Result GetVoltageImpl(u32 idx, u32 &micro_volts) {
+        if (!IsRegulatorOpen(idx)) {
+            R_SUCCEED();
+        }
+
+        Regulator &regulator = GetRegulator(idx);
+        switch (regulator.type) {
+            case PmicType_Main:        R_RETURN(GetVoltageMax77620(idx, micro_volts));
+            case PmicType_Erista_Dvfs: R_RETURN(GetVoltageMax77621(idx, micro_volts));
+            case PmicType_Mariko_Dvfs: R_RETURN(GetVoltageMax77812(idx, micro_volts));
+            default:                   AMS_ABORT();
+        }
+    }
+
 
     Result SetVoltage(PowerDomain *domain, u32 micro_volts) {
         R_UNLESS(domain != nullptr, ResultInvalidArgument());

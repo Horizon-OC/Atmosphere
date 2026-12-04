@@ -20,6 +20,14 @@
 
 namespace ams::pcv::rgltr {
 
+    /* This is gross but nvidia forces me... */
+    /* TODO: SOlve this in a better way than exposing the impl functions? */
+    Result EnablePowerDomainImpl(u32 idx);
+    Result IsPowerDomainEnabledImpl(u32 idx, bool &enabled);
+    Result DisablePowerDomainImpl(u32 idx);
+    Result SetVoltageImpl(u32 idx, u32 micro_volts);
+    Result GetVoltageImpl(u32 idx, u32 &micro_volts);
+
     Result SetVoltage(PowerDomain *domain, u32 micro_volts);
     Result GetVoltage(PowerDomain *domain, u32 &micro_volts);
     Result GetCachedVoltage(PowerDomain *domain, u32 &micro_volts);

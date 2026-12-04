@@ -26,7 +26,8 @@
 #include "pcv_clkrst_gpu.hpp"
 #include "pcv_clkrst_system_clock.hpp"
 #include "pcv_clkrst_table_util.hpp"
-#include "vapours/svc/svc_definitions.hpp"
+#include "pcv_clkrst_dvfs.hpp"
+#include "pcv_clkrst_pmu.hpp"
 
 namespace ams::pcv::clkrst {
 
@@ -352,6 +353,8 @@ namespace ams::pcv::clkrst {
         /* In fact all of them are unused except rmos_debug_flag, which isn't even used here and actually just re-read later */
         /* So we will skip this for now. */
         InitClockSocInfo();
+        InitializePmu();
+        InitializeDvfs();
     }
 
 }
