@@ -22,6 +22,8 @@ namespace ams::pcv::clkrst {
 
     namespace impl {
 
+        void SetupPllXT210(const ClkPllInfo &info);
+        void SetupPllXT210B01(const ClkPllInfo &info);
         void SetupPllCnT210(const ClkPllInfo &info);
         void SetupPllCnT210B01(const ClkPllInfo &info);
         void SetupPllAT210(const ClkPllInfo &info);

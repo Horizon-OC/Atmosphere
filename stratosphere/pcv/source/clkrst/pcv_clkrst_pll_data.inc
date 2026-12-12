@@ -103,7 +103,7 @@ constexpr ClkPllSdm Plld0Sdm = { 0x0, 0x10000,    0x0, 0x0 };
 constexpr ClkPllSdm Plld2Sdm = { 0x1, 0x80000000, 0x3, 0x0 };
 constexpr ClkPllSdm PlldpSdm = { 0x1, 0x80000000, 0x3, 0x0 };
 
-constexpr ClkPllParam Pllx0Param    = { 2700000000, 12000000, 800000000,  12000000, 38400000, 1350000000, 2700000000, 300, 0,         0x0, Pllx0CfgT210,    2, 0x0, 0x0,        0x0, nullptr };
+constexpr ClkPllParam Pllx0Param    = { 2700000000, 12000000, 800000000,  12000000, 38400000, 1350000000, 2700000000, 300, 0,         0x0, Pllx0CfgT210,    2, 0x0, 0x0,        0x0, SetupPllXT210 };
 constexpr ClkPllParam Pllc0Param    = { 1130000000, 12000000, 700000000,  12000000, 50000000, 600000000,  1200000000, 300, 0,         0x0, Pllc0CfgT210,    2, 0x0, 0x0,        0x0, SetupPllCnT210 };
 constexpr ClkPllParam Pllc2Param    = { 1130000000, 12000000, 700000000,  12000000, 50000000, 600000000,  1200000000, 300, 0,         0x0, Pllc2CfgT210,    2, 0x0, 0x0,        0x0, SetupPllCnT210 };
 constexpr ClkPllParam Pllc3Param    = { 1130000000, 12000000, 700000000,  12000000, 50000000, 600000000,  1200000000, 300, 0,         0x0, Pllc3CfgT210,    2, 0x0, 0x0,        0x0, SetupPllCnT210 };
@@ -252,7 +252,7 @@ constexpr ClkPllSdm PlldpSdmT210B01 = { 0x1, 0x80000000, 0x3, 0x0 };
 constexpr ClkPllSdm PllmSdmT210B01  = { 0x1, 0x80000000, 0x3, 0x0 };
 constexpr ClkPllSdm PllmbSdmT210B01 = { 0x1, 0x80000000, 0x3, 0x0 };
 
-constexpr ClkPllParam Pllx0ParamT210B01    = { 3000000000, 13500000, 800000000, 13500000, 38400000, 1300000000, 3000000000, 300, 0,         0x0, Pllx0CfgT210B01,    2, 0x2, 0x0,        0x0, nullptr };
+constexpr ClkPllParam Pllx0ParamT210B01    = { 3000000000, 13500000, 800000000, 13500000, 38400000, 1300000000, 3000000000, 300, 0,         0x0, Pllx0CfgT210B01,    2, 0x2, 0x0,        0x0, SetupPllXT210B01 };
 constexpr ClkPllParam Pllc0ParamT210B01    = { 1200000000, 19200000, 700000000, 19200000, 38400000, 600000000,  1200000000, 300, 0,         0x0, Pllc0CfgT210B01,    2, 0x2, 0x0,        0x0, SetupPllCnT210B01 };
 constexpr ClkPllParam Pllc2ParamT210B01    = { 1200000000, 19200000, 700000000, 19200000, 38400000, 600000000,  1200000000, 300, 0,         0x0, Pllc2CfgT210B01,    2, 0x2, 0x0,        0x0, SetupPllCnT210B01 };
 constexpr ClkPllParam Pllc3ParamT210B01    = { 1200000000, 19200000, 700000000, 19200000, 38400000, 600000000,  1200000000, 300, 0,         0x0, Pllc3CfgT210B01,    2, 0x2, 0x0,        0x0, SetupPllCnT210B01 };
