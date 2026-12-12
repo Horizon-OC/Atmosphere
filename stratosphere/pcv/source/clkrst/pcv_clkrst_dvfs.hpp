@@ -35,11 +35,16 @@ namespace ams::pcv::clkrst {
         s32 max_pll_freq_index;
         bool access_enabled;
         s32 access_count;
-        bool force_dfll;
+        bool use_dfll;
+        bool is_unused;
         size_t num_freqs;
         CvbDfllData dfll_data;
     };
 
+    DvfsRail &GetDvfsRailByType(const DvfsRailType rail_type);
+    s32 FindFreqIndex(const Dvfs &dvfs, u64 freq);
+    bool SetDvfsFreq(DvfsRailType rail_type, u64 freq);
+    bool SetupDvfsDfllSelection(const DvfsRailType rail_type, const bool use_dfll);
     void InitializeDvfs();
 
 }

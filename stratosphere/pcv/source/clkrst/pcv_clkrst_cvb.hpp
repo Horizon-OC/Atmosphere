@@ -36,16 +36,16 @@ namespace ams::pcv::clkrst {
     };
 
     struct CvbDfllData {
-
         u32 tune0_low;
         u32 tune0_high;
         u32 tune1_low;
         u32 tune1_high;
+        bool force_low_tune;
 
         u64 droop_rate_min;
         u64 use_dfll_rate_min;
 
-        u64 out_rate_min;
+        u64 fmax_at_vmin_rate;
         u64 dvco_calibration_max;
 
         s32 tune_high_min_millivolts; /* High vmin. */
@@ -103,6 +103,10 @@ namespace ams::pcv::clkrst {
         const s32 uv = std::max(mv * 1000, offset) - offset;
 
         return (align.offset_uv + util::DivideUp(uv, step) * align.step_uv) / 1000;
+    }
+
+    ALWAYS_INLINE u32 GetVoltageFromVoltCode(u8 volt_code, const DvfsRailAlignment &alignment) {
+        return alignment.offset_uv + volt_code * alignment.step_uv;
     }
 
     u32 GetMaxCvbFrequency(CvbTable &table);

@@ -46,6 +46,12 @@ namespace ams::pcv::clkrst {
         constexpr u32 PllCnMisc1Iddq      = BIT(27);
         constexpr u32 PllCnMiscDefaults[] = { 0x40080000, 0x08000000, 0x1F720F05, 0x000000C4 };
 
+        constexpr u32 PllXHwCtrlCfg         = 0x548;
+        constexpr u32 PllXHwCtrlCfgSwctl    = BIT(0);
+        constexpr u32 PllXMisc0Default      = 0x00040000;
+        constexpr u32 PllXMisc1DefaultT210  = 0x20;
+        constexpr u32 PllXMisc3Iddq         = BIT(3);
+
         constexpr u32 PllABaseIddq            = BIT(25);
         constexpr u32 PllAMisc0DefaultT210    = 0x12000020;
         constexpr u32 PllAMisc0DefaultT210B01 = 0x10000000;
@@ -454,6 +460,46 @@ namespace ams::pcv::clkrst {
             return true;
         }
 
+        void SetupPllX(const ClkPllInfo &info, u32 misc1) {
+            AMS_ABORT_UNLESS((ReadCarReg(PllXHwCtrlCfg) & PllXHwCtrlCfgSwctl) != 0);
+
+            WriteCarReg(info.misc_regs[0], PllXMisc0Default);
+            WriteCarReg(info.misc_regs[1], misc1);
+            WriteCarReg(info.misc_regs[2], 0);
+            WriteCarReg(info.misc_regs[3], PllXMisc3Iddq);
+            WriteCarReg(info.misc_regs[4], 0);
+            WriteCarReg(info.misc_regs[5], 0);
+            FlushPllReg(info.misc_regs[5]);
+
+            g_pll_setup_done[GetPllIndex(info)] = true;
+        }
+
+        void EnablePllX(const ClkPllInfo &info) {
+            EnablePll(info, info.misc_regs[3], PllXMisc3Iddq, info.base_reg, BIT(info.lock_bit));
+            ReloadPllxSourceClock();
+        }
+
+        bool ConfigurePllX(const ClkPllInfo &info, u32 divp, u32 divn, u32 divm) {
+            const u32 base = ReadCarReg(info.base_reg);
+
+            if (IsPllSetupDone(info)) {
+                if (IsPllEnabled(info, base)) {
+                    RelockPll(info, base, divp, divn, divm, nullptr, 0);
+                    WaitPllBaseLock(info);
+                    ReloadPllxSourceClock();
+                    return true;
+                }
+
+                WritePllReg(info.base_reg, SetPllDivs(info, base, divp, divn, divm));
+            } else {
+                DisablePll(info, info.misc_regs[3], PllXMisc3Iddq);
+                WritePllReg(info.base_reg, SetPllDivs(info, ReadCarReg(info.base_reg), divp, divn, divm));
+            }
+
+            EnablePllX(info);
+            return true;
+        }
+
         void EnablePllA(const ClkPllInfo &info) {
             EnablePll(info, info.base_reg, PllABaseIddq, info.base_reg, BIT(info.lock_bit));
         }
@@ -799,6 +845,14 @@ namespace ams::pcv::clkrst {
 
     }
 
+    void DisablePllX() {
+        constexpr size_t Pllx0Index = FindPllIndex("PLLX0");
+        const ClkPllInfo &info = GetPllInfoTable()[Pllx0Index];
+
+        DisablePll(info, info.misc_regs[3], PllXMisc3Iddq);
+        ReloadPllxSourceClock();
+    }
+
     namespace impl {
 
         void SetupPllCnT210(const ClkPllInfo &info) {
@@ -808,6 +862,14 @@ namespace ams::pcv::clkrst {
             FlushPllReg(info.misc_regs[3]);
 
             g_pll_setup_done[GetPllIndex(info)] = true;
+        }
+
+        void SetupPllXT210(const ClkPllInfo &info) {
+            SetupPllX(info, PllXMisc1DefaultT210);
+        }
+
+        void SetupPllXT210B01(const ClkPllInfo &info) {
+            SetupPllX(info, 0);
         }
 
         void SetupPllCnT210B01(const ClkPllInfo &info) {
@@ -1011,7 +1073,7 @@ namespace ams::pcv::clkrst {
         }
 
         if ((info.flags & PllInfoFlag_PllX) != 0) {
-            AMS_ABORT("TODO: PLLX");
+            return ConfigurePllX(info, divp, cfg.n, cfg.m);
         }
 
         if ((info.flags & (PllInfoFlag_PllC | PllInfoFlag_PllC2 | PllInfoFlag_PllC3 | PllInfoFlag_PllA1)) != 0) {

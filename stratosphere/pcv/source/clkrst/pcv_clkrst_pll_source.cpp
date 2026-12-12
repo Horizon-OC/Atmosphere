@@ -519,6 +519,8 @@ namespace ams::pcv::clkrst {
     }
 
     void ReloadPllxSourceClock() {
+        g_pll_node_reloaded = true;
+
         const u32 pll_ref_khz = GetNodeFreq(ClkSourceId_PllRef);
         SetNodeFreq(ClkSourceId_PllX0, ReadPllFreq(FindPllIndex("PLLX0"), pll_ref_khz, true, false));
     }
@@ -541,8 +543,7 @@ namespace ams::pcv::clkrst {
     }
 
     bool SetPllClockSrcFreq(size_t pll_index, u32 freq_khz, u32 flags) {
-        constexpr size_t GpuIndex   = FindPllIndex("GPU");
-        constexpr size_t Pllx0Index = FindPllIndex("PLLX0");
+        constexpr size_t GpuIndex = FindPllIndex("GPU");
 
         AMS_ABORT_UNLESS(pll_index < PllCount);
 
@@ -550,7 +551,7 @@ namespace ams::pcv::clkrst {
             return false;
         }
 
-        if (pll_index == GpuIndex || pll_index == Pllx0Index) {
+        if (pll_index == GpuIndex) {
             AMS_ABORT("TODO");
         }
 

@@ -163,6 +163,7 @@ namespace ams::pcv::clkrst {
     void ConfigurePllOut(const ClkPllInfo &info, u32 ratio);
 
     bool SetPllClockSrcFreq(size_t pll_index, u32 freq_khz, u32 flags);
+    void DisablePllX();
     bool GetNSetPllConfigParam(const ClkPllInfo &info, u32 ref_khz, u32 target_khz, u32 flags);
 
 }

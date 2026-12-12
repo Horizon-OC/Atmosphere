@@ -33,27 +33,43 @@ namespace ams::pcv::clkrst {
         u8 cg;
         u8 cg_scale;
         u16 droop_cut_value;
-        u8 unk_12;
+        u8 scale_out_ramp;
         u8 unk_13[5];
     };
 
     struct ClDvfsPlatformData {
         u32 flags;
-        u8 pmu_if;
-        u32 i2c_fs_rate;
-        u32 unk_0C[3];
-        u8 unk_18;
+        u8 use_i2c;
+        union {
+            struct {
+                u64 fs_rate;
+                u64 hs_rate;
+            } i2c;
+            struct {
+                u32 rate;
+                u32 unk_0C;
+                u32 unk_10;
+                u32 pinmux_offset;
+            } pwm;
+        };
+        u8 i2c_hs_master_code;
         u8 i2c_voltage_reg;
         u16 i2c_slave_addr;
-        u32 unk_1C;
+        u32 i2c_addr_10bit;
         ClDvfsVoltageRegMap *vdd_map;
-        int vdd_map_size;
-        int unk_2C;
-        u32 unk_30;
-        u32 unk_34;
+        u32 vdd_map_size;
+        s32 pmu_undershoot_gb_mv;
+        u32 voltage_settle_us;
+        u32 reg_value_fixed_bits;
         ClDvfsCfgParam *cfg_param;
     };
 
     ClDvfsVoltageRegMap *GetCldvfsVddMap();
+
+    struct Dvfs;
+
+    bool SetClDvfsFreq(u64 rate_hz);
+    void InitializeClDvfs(Dvfs &dvfs);
+    bool DisableClDvfs();
 
 }

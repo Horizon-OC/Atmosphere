@@ -24,6 +24,7 @@
 #include <vapours/tegra/tegra_ahb_arbc.hpp>
 #include <vapours/tegra/tegra_apb_misc.hpp>
 #include <vapours/tegra/tegra_avp_cache.hpp>
+#include <vapours/tegra/tegra_dvfs.hpp>
 #include <vapours/tegra/tegra_clkrst.hpp>
 #include <vapours/tegra/tegra_emc.hpp>
 #include <vapours/tegra/tegra_evp.hpp>

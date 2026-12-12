@@ -20,6 +20,7 @@
 #include "pcv_clkrst_cldvfs.hpp"
 #include "pcv_clkrst_cvb.hpp"
 #include "../pcv_hardware_type.hpp"
+#include "pcv_clkrst_dvfs.hpp"
 #include "pcv_clkrst_dvfs_thermal.hpp"
 #include "pcv_clkrst_pmu.hpp"
 #include "stratosphere/regulator/regulator_types.hpp"
@@ -35,44 +36,43 @@ namespace ams::pcv::clkrst {
         };
 
         ClDvfsPlatformData g_cldvfs_data_default = {
-            .i2c_fs_rate = 12750000,
-            .unk_0C      = { 0, 0, 12676, },
-            .vdd_map     = GetCldvfsVddMap(),
-            .unk_30      = 100,
-            .cfg_param   = std::addressof(g_cldvfs_cfg_param),
+            .pwm               = { .rate = 12750000, .pinmux_offset = 0x3184, },
+            .vdd_map           = GetCldvfsVddMap(),
+            .voltage_settle_us = 100,
+            .cfg_param         = std::addressof(g_cldvfs_cfg_param),
         };
 
         ClDvfsPlatformData g_cldvfs_data_max77621 = {
-            .pmu_if          = true,
-            .i2c_fs_rate     = 400000,
-            .i2c_voltage_reg = 0x01,
-            .i2c_slave_addr  = 0x36,
-            .vdd_map         = GetCldvfsVddMap(),
-            .unk_30          = 100,
-            .unk_34          = 128,
-            .cfg_param       = std::addressof(g_cldvfs_cfg_param),
+            .use_i2c              = true,
+            .i2c                  = { .fs_rate = 400000, },
+            .i2c_voltage_reg      = 0x01,
+            .i2c_slave_addr       = 0x36,
+            .vdd_map              = GetCldvfsVddMap(),
+            .voltage_settle_us    = 100,
+            .reg_value_fixed_bits = Max77621DvcDvsEnableBit,
+            .cfg_param            = std::addressof(g_cldvfs_cfg_param),
         };
 
         ClDvfsPlatformData g_cldvfs_data_max77812B = {
-            .flags           = 0x80,
-            .pmu_if          = true,
-            .i2c_fs_rate     = 400000,
-            .i2c_voltage_reg = 0x26,
-            .i2c_slave_addr  = 0x66,
-            .vdd_map         = GetCldvfsVddMap(),
-            .unk_30          = 120,
-            .cfg_param       = std::addressof(g_cldvfs_cfg_param),
+            .flags             = 0x80,
+            .use_i2c           = true,
+            .i2c               = { .fs_rate = 400000, },
+            .i2c_voltage_reg   = 0x26,
+            .i2c_slave_addr    = 0x66,
+            .vdd_map           = GetCldvfsVddMap(),
+            .voltage_settle_us = 120,
+            .cfg_param         = std::addressof(g_cldvfs_cfg_param),
         };
 
         ClDvfsPlatformData g_cldvfs_data_max77812A = {
-            .flags           = 0x80,
-            .pmu_if          = true,
-            .i2c_fs_rate     = 400000,
-            .i2c_voltage_reg = 0x26,
-            .i2c_slave_addr  = 0x62,
-            .vdd_map         = GetCldvfsVddMap(),
-            .unk_30          = 120,
-            .cfg_param       = std::addressof(g_cldvfs_cfg_param),
+            .flags             = 0x80,
+            .use_i2c           = true,
+            .i2c               = { .fs_rate = 400000, },
+            .i2c_voltage_reg   = 0x26,
+            .i2c_slave_addr    = 0x62,
+            .vdd_map           = GetCldvfsVddMap(),
+            .voltage_settle_us = 120,
+            .cfg_param         = std::addressof(g_cldvfs_cfg_param),
         };
 
         DvfsRail g_cpu_rail_info_default = {
@@ -135,6 +135,7 @@ namespace ams::pcv::clkrst {
         bool TripsDescending(s32 idx, DvfsThermalLimit *limit) {
             return idx > 0 && limit[idx - 1].temperature_mc > limit[idx].temperature_mc;
         }
+
     }
 
     bool DvfsRailInitThermalLimits(DvfsThermalLimit *limits, s32 count, s32 min_mv, s32 max_mv, const DvfsRailAlignment &alignment) {
@@ -192,6 +193,21 @@ namespace ams::pcv::clkrst {
         }
 
         soc_rail = g_soc_rail_info;
+    }
+
+    bool EnableDvfsRail(const DvfsRailType rail_type) {
+        DvfsRail &rail = GetDvfsRailByType(rail_type);
+
+        if (rail.millivolts == 0) {
+            return false;
+        }
+
+        if (rail_type != DvfsRailType_Soc) {
+            rail.enabled = true;
+            return true;
+        }
+
+        AMS_ABORT("TODO return VerifySocDvfsBindings");
     }
 
 }

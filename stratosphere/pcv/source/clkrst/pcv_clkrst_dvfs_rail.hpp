@@ -60,7 +60,7 @@ namespace ams::pcv::clkrst {
     };
 
     void DvfsGetRailsInfo(DvfsRail &cpu_rail, DvfsRail &gpu_rail, DvfsRail &soc_rail);
-
+    bool EnableDvfsRail(const DvfsRailType rail_type);
     bool DvfsRailInitThermalLimits(DvfsThermalLimit *limits, s32 count, s32 min_mv, s32 max_mv, const DvfsRailAlignment &alignment);
 
 }

@@ -43,7 +43,9 @@ namespace ams::pcv::clkrst {
     bool SetDeviceClockEnabled(const char *name, bool enable);
     bool SetDeviceReset(const char *name, bool reset);
     bool EnsureDeviceClockEnabled(const char *name);
+    u32 GetDeviceClockFreq(ClkDeviceClock &clock);
     bool SetDeviceClockFreq(ClkDeviceClock &clock, u32 freq_khz);
+    u32 GetDeviceClockFreq(const char *name);
     bool SetDeviceClockFreq(const char *name, u32 freq_khz);
 
     u32 CountDevicesUsingClockSource(ClkSourceId source_id, bool enabled_only);

@@ -22,5 +22,6 @@
 namespace ams::pcv::clkrst {
 
     bool SetSpecialClockModuleFreq(const ClkSystemInfoType type, u32 freq_khz);
+    bool ConfigureSystemClock(ClkSystemInfoType type, u32 source, u32 dividend, u32 divisor);
 
 }

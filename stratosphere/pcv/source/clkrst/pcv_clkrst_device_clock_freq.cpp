@@ -175,6 +175,23 @@ namespace ams::pcv::clkrst {
 
     }
 
+    u32 GetDeviceClockFreq(ClkDeviceClock &clock) {
+        constexpr u32 InvalidFreq = 0xFFFFFFFF;
+
+        if (!IsDeviceClockEnabled(clock.clk_enb_set_reg, clock.bank_bit)) {
+            return InvalidFreq;
+        }
+
+        return ReadDeviceClockSource(*clock.reg_info).freq_khz;
+    }
+
+    u32 GetDeviceClockFreq(const char *name) {
+        ClkDeviceClock *clock = FindDeviceClock(name);
+        AMS_ABORT_UNLESS(clock != nullptr);
+
+        return GetDeviceClockFreq(*clock);
+    }
+
     bool SetDeviceClockFreq(ClkDeviceClock &clock, u32 freq_khz) {
         if (freq_khz == 0) {
             return false;

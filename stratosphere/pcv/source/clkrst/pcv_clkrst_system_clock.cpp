@@ -21,6 +21,7 @@
 #include "pcv_clkrst_pll_data.hpp"
 #include "pcv_clkrst_pll_source.hpp"
 #include "pcv_clkrst_table_util.hpp"
+#include "pcv_clkrst_table_util.hpp"
 #include "pcv_clkrst_pll.hpp"
 #include "vapours/assert.hpp"
 
@@ -52,8 +53,6 @@ namespace ams::pcv::clkrst {
 
             /* NOTE: Nintendo does not perform databarrier synchronization here. */
             WriteCarReg(reg, value);
-            AMS_UNUSED(ReadCarReg(reg));
-            SleepUs(2);
         }
 
         void ConfigureSuperDivider(u32 reg, u32 extra_bits, u32 dividend, u32 divisor) {
@@ -92,65 +91,6 @@ namespace ams::pcv::clkrst {
             reg &= ~(RateMask << RateShift);
             reg |= (divisor & RateMask) << RateShift;
             WriteCarReg(CLK_RST_CONTROLLER_CLK_SYSTEM_RATE, reg);
-        }
-
-        void ConfigureSystemClock(ClkSystemInfoType type, u32 source, u32 dividend, u32 divisor) {
-            switch (type) {
-                /* Configure system bus clock. */
-                case ClkSystemInfoType_Sclk: {
-                    constexpr u32 SourceMask = 0x7;
-                    ConfigureBurstPolicy(CLK_RST_CONTROLLER_SCLK_BURST_POLICY, source, SourceMask);
-                    ConfigureDivider(CLK_RST_CONTROLLER_SUPER_SCLK_DIVIDER, dividend, divisor);
-                    break;
-                }
-                /* Configure cpu cluster clock */
-                case ClkSystemInfoType_Cclk: {
-                    constexpr u32 SourceMask = 0xF;
-                    EnsurePllpEnabled(source);
-                    ConfigureBurstPolicy(CLK_RST_CONTROLLER_CCLKG_BURST_POLICY, source, SourceMask);
-                    ConfigureDivider(CLK_RST_CONTROLLER_SUPER_CCLKG_DIVIDER, dividend, divisor);
-                    break;
-                }
-                /* Configure high-speed bus clock */
-                case ClkSystemInfoType_Hclk: {
-                    ConfigureHclk(divisor);
-                    break;
-                }
-                /* Configure peripheral bus clock */
-                case ClkSystemInfoType_Pclk: {
-                    ConfigurePclk(divisor);
-                    break;
-                }
-                /* Configure audio dsp clock */
-                case ClkSystemInfoType_Aclk: {
-                    constexpr u32 SourcePllpOut0      = 2;
-                    constexpr u32 SourceClkM          = 6;
-                    constexpr u32 SourcePllA1OutLj    = 8;
-                    constexpr u32 ClkEnbPllpAdsp      = BIT(27);
-                    constexpr u32 AclkClkDivisor      = 4;
-                    constexpr u32 AclkClkDivisorShift = 16;
-
-                    if (source != SourcePllpOut0 && source != SourceClkM && source != SourcePllA1OutLj) {
-                        return;
-                    }
-
-                    /* Configure the super divider */
-                    ConfigureSuperDivider(CLK_RST_CONTROLLER_SUPER_ACLK_DIVIDER, AclkClkDivisor << AclkClkDivisorShift, dividend, divisor);
-
-                    /* Ensure it's enabled.*/
-                    if (source == SourcePllpOut0) {
-                        WriteClkReg(CLK_RST_CONTROLLER_CLK_ENB_X_SET, ClkEnbPllpAdsp);
-                    }
-
-                    constexpr u32 SourceMask = 0xF;
-                    ConfigureBurstPolicy(CLK_RST_CONTROLLER_ACLK_BURST_POLICY, source, SourceMask);
-                    break;
-                }
-                case ClkSystemInfoType_Emc:
-                default: {
-                    break;
-                }
-            }
         }
 
         inline bool UseSclkPllSource(u32 freq_khz) {
@@ -323,6 +263,74 @@ namespace ams::pcv::clkrst {
             return true;
         }
 
+    }
+
+    bool ConfigureSystemClock(ClkSystemInfoType type, u32 source, u32 dividend, u32 divisor) {
+        switch (type) {
+            /* Configure system bus clock. */
+            case ClkSystemInfoType_Sclk: {
+                constexpr u32 SourceMask = 0x7;
+                ConfigureBurstPolicy(CLK_RST_CONTROLLER_SCLK_BURST_POLICY, source, SourceMask);
+                ConfigureDivider(CLK_RST_CONTROLLER_SUPER_SCLK_DIVIDER, dividend, divisor);
+                break;
+            }
+            /* Configure cpu cluster clock */
+            case ClkSystemInfoType_Cclk: {
+                constexpr u32 SourceMask = 0xF;
+                EnsurePllpEnabled(source);
+                ConfigureBurstPolicy(CLK_RST_CONTROLLER_CCLKG_BURST_POLICY, source, SourceMask);
+
+                constexpr u32 SuperCclkgDividerUseThermControls = BIT(30);
+                if ((ReadCarReg(CLK_RST_CONTROLLER_SUPER_CCLKG_DIVIDER) & SuperCclkgDividerUseThermControls) == 0) {
+                    ConfigureDivider(CLK_RST_CONTROLLER_SUPER_CCLKG_DIVIDER, dividend, divisor);
+                }
+                break;
+            }
+            /* Configure high-speed bus clock */
+            case ClkSystemInfoType_Hclk: {
+                ConfigureHclk(divisor);
+                break;
+            }
+            /* Configure peripheral bus clock */
+            case ClkSystemInfoType_Pclk: {
+                ConfigurePclk(divisor);
+                break;
+            }
+            /* Configure audio dsp clock */
+            case ClkSystemInfoType_Aclk: {
+                constexpr u32 SourcePllpOut0      = 2;
+                constexpr u32 SourceClkM          = 6;
+                constexpr u32 SourcePllA1OutLj    = 8;
+                constexpr u32 ClkEnbPllpAdsp      = BIT(27);
+                constexpr u32 AclkClkDivisor      = 4;
+                constexpr u32 AclkClkDivisorShift = 16;
+
+                if (source != SourcePllpOut0 && source != SourceClkM && source != SourcePllA1OutLj) {
+                    return false;
+                }
+
+                /* Configure the super divider */
+                ConfigureSuperDivider(CLK_RST_CONTROLLER_SUPER_ACLK_DIVIDER, AclkClkDivisor << AclkClkDivisorShift, dividend, divisor);
+
+                /* Ensure it's enabled.*/
+                if (source == SourcePllpOut0) {
+                    WriteClkReg(CLK_RST_CONTROLLER_CLK_ENB_X_SET, ClkEnbPllpAdsp);
+                }
+
+                constexpr u32 SourceMask = 0xF;
+                ConfigureBurstPolicy(CLK_RST_CONTROLLER_ACLK_BURST_POLICY, source, SourceMask);
+                break;
+            }
+            case ClkSystemInfoType_Emc:
+            default: {
+                break;
+            }
+        }
+
+        AMS_UNUSED(ReadCarReg(CLK_RST_CONTROLLER_CLK_SYSTEM_RATE));
+        SleepUs(2);
+
+        return true;
     }
 
     bool SetSpecialClockModuleFreq(const ClkSystemInfoType type, u32 freq_khz) {

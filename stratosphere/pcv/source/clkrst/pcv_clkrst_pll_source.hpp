@@ -84,6 +84,12 @@ namespace ams::pcv::clkrst {
         ClkSclkSource_Pllp     = 0x3,
     };
 
+    enum ClkCclkSource : u32 {
+        ClkCclkSource_PllpOut4 = 5,
+        ClkCclkSource_Pllx     = 8,
+        ClkCclkSource_Dfll     = 15,
+    };
+
     extern ClkSourceNode g_clk_source_node_table[ClkSourceId_Count];
 
     ClkSourceNode &GetSourceNode(ClkSourceId id);

@@ -17,14 +17,16 @@
 #include <stratosphere.hpp>
 #include "pcv_clkrst_dvfs.hpp"
 #include "../pcv_hardware_type.hpp"
+#include "pcv_clkrst_cldvfs.hpp"
 #include "pcv_clkrst_cvb.hpp"
+#include "pcv_clkrst_device_clock.hpp"
+#include "pcv_clkrst_device_info.hpp"
 #include "pcv_clkrst_dvfs_rail.hpp"
+#include "pcv_clkrst_pll.hpp"
+#include "pcv_clkrst_pll_data.hpp"
 #include "pcv_clkrst_pll_source.hpp"
 #include "pcv_clkrst_pmu.hpp"
-#include "stratosphere/clkrst/clkrst_types.hpp"
-#include "stratosphere/os/os_sdk_mutex.hpp"
-#include "switch/runtime/btdev.h"
-#include "vapours/reg.hpp"
+#include "pcv_clkrst_system_clock.hpp"
 
 namespace ams::pcv::clkrst {
 
@@ -87,7 +89,7 @@ namespace ams::pcv::clkrst {
                 .tune1_high                  = 0x0,
                 .droop_rate_min              = 1000000,
                 .use_dfll_rate_min           = false,
-                .out_rate_min                = 0,
+                .fmax_at_vmin_rate           = 0,
                 .dvco_calibration_max        = 0,
                 .tune_high_min_millivolts    = 0,
                 .tune_high_margin_millivolts = 0,
@@ -130,7 +132,7 @@ namespace ams::pcv::clkrst {
                 .tune1_high                  = 0x3FFF7FF,
                 .droop_rate_min              = 1000000,
                 .use_dfll_rate_min           = false,
-                .out_rate_min                = 0,
+                .fmax_at_vmin_rate           = 0,
                 .dvco_calibration_max        = 3238500,
                 .tune_high_min_millivolts    = 850,
                 .tune_high_margin_millivolts = 38,
@@ -153,16 +155,16 @@ namespace ams::pcv::clkrst {
                 {  714000, {  885768, -20215, 27, 0, 0, 0, }, {             0, 0, 0, 0, 0, 0, }, },
                 {  816000, {  929540, -21725, 27, 0, 0, 0, }, {             0, 0, 0, 0, 0, 0, }, },
                 {  918000, {  976958, -23225, 27, 0, 0, 0, }, {             0, 0, 0, 0, 0, 0, }, },
-                { 1020000, { 1028021, -24725, 27, 0, 0, 0, }, { MarikoCpuVmax, 0, 0, 0, 0, 0, }, },
-                { 1122000, { 1082730, -26235, 27, 0, 0, 0, }, { MarikoCpuVmax, 0, 0, 0, 0, 0, }, },
-                { 1224000, { 1141084, -27735, 27, 0, 0, 0, }, { MarikoCpuVmax, 0, 0, 0, 0, 0, }, },
-                { 1326000, { 1203084, -29245, 27, 0, 0, 0, }, { MarikoCpuVmax, 0, 0, 0, 0, 0, }, },
-                { 1428000, { 1268729, -30745, 27, 0, 0, 0, }, { MarikoCpuVmax, 0, 0, 0, 0, 0, }, },
-                { 1581000, { 1374032, -33005, 27, 0, 0, 0, }, { MarikoCpuVmax, 0, 0, 0, 0, 0, }, },
-                { 1683000, { 1448791, -34505, 27, 0, 0, 0, }, { MarikoCpuVmax, 0, 0, 0, 0, 0, }, },
-                { 1785000, { 1527196, -36015, 27, 0, 0, 0, }, { MarikoCpuVmax, 0, 0, 0, 0, 0, }, },
-                { 1887000, { 1609246, -37515, 27, 0, 0, 0, }, { MarikoCpuVmax, 0, 0, 0, 0, 0, }, },
-                { 1963500, { 1675751, -38635, 27, 0, 0, 0, }, { MarikoCpuVmax, 0, 0, 0, 0, 0, }, },
+                { 1020000, { 1028021, -24725, 27, 0, 0, 0, }, { MarikoCpuVmax * 1000, 0, 0, 0, 0, 0, }, },
+                { 1122000, { 1082730, -26235, 27, 0, 0, 0, }, { MarikoCpuVmax * 1000, 0, 0, 0, 0, 0, }, },
+                { 1224000, { 1141084, -27735, 27, 0, 0, 0, }, { MarikoCpuVmax * 1000, 0, 0, 0, 0, 0, }, },
+                { 1326000, { 1203084, -29245, 27, 0, 0, 0, }, { MarikoCpuVmax * 1000, 0, 0, 0, 0, 0, }, },
+                { 1428000, { 1268729, -30745, 27, 0, 0, 0, }, { MarikoCpuVmax * 1000, 0, 0, 0, 0, 0, }, },
+                { 1581000, { 1374032, -33005, 27, 0, 0, 0, }, { MarikoCpuVmax * 1000, 0, 0, 0, 0, 0, }, },
+                { 1683000, { 1448791, -34505, 27, 0, 0, 0, }, { MarikoCpuVmax * 1000, 0, 0, 0, 0, 0, }, },
+                { 1785000, { 1527196, -36015, 27, 0, 0, 0, }, { MarikoCpuVmax * 1000, 0, 0, 0, 0, 0, }, },
+                { 1887000, { 1609246, -37515, 27, 0, 0, 0, }, { MarikoCpuVmax * 1000, 0, 0, 0, 0, 0, }, },
+                { 1963500, { 1675751, -38635, 27, 0, 0, 0, }, { MarikoCpuVmax * 1000, 0, 0, 0, 0, 0, }, },
             },
         };
 
@@ -175,7 +177,7 @@ namespace ams::pcv::clkrst {
                 .tune1_high                  = 0x0,
                 .droop_rate_min              = 0,
                 .use_dfll_rate_min           = false,
-                .out_rate_min                = 0,
+                .fmax_at_vmin_rate           = 0,
                 .dvco_calibration_max        = 0,
                 .tune_high_min_millivolts    = 0,
                 .tune_high_margin_millivolts = 0,
@@ -214,7 +216,7 @@ namespace ams::pcv::clkrst {
                 .tune1_high                  = 0x0,
                 .droop_rate_min              = 0,
                 .use_dfll_rate_min           = false,
-                .out_rate_min                = 0,
+                .fmax_at_vmin_rate           = 0,
                 .dvco_calibration_max        = 0,
                 .tune_high_min_millivolts    = 0,
                 .tune_high_margin_millivolts = 0,
@@ -399,7 +401,7 @@ namespace ams::pcv::clkrst {
             g_cpu_dvfs.dfll_data                       = g_cpu_cvb->dfll_data;
             g_cpu_dvfs.dfll_data.min_millivolts        = min_dfll_mv;
             g_cpu_dvfs.dfll_data.use_dfll_rate_min     = use_dfll_rate_min * g_cpu_cvb->freqs_multiplier;
-            g_cpu_dvfs.dfll_data.out_rate_min          = dfll_fmax_at_vmin * g_cpu_cvb->freqs_multiplier;
+            g_cpu_dvfs.dfll_data.fmax_at_vmin_rate     = dfll_fmax_at_vmin * g_cpu_cvb->freqs_multiplier;
             g_cpu_dvfs.dfll_data.dvco_calibration_max *= g_cpu_cvb->freqs_multiplier;
         }
 
@@ -617,6 +619,236 @@ namespace ams::pcv::clkrst {
             }
         }
 
+        bool SetDvfsVoltage(DvfsRail *rail, s32 millivolts) {
+            s32 rail_millivolts = rail->millivolts;
+
+            if (rail->suspended) {
+                /* Suspended rail cannot be scaled up. */
+                return millivolts <= rail_millivolts;
+            }
+
+            rail->new_millivolts = millivolts;
+
+            s32 target_millivolts;
+            if (rail->enabled) {
+                target_millivolts = millivolts;
+            } else {
+                target_millivolts = rail->nominal_millivolts;
+            }
+
+            constexpr s32 MaxVoltageStepDownMv = 100;
+
+            while (rail_millivolts != target_millivolts) {
+                rail_millivolts = std::max(target_millivolts, rail_millivolts - MaxVoltageStepDownMv);
+
+                if (R_FAILED(T21xSetVoltage(rail->type, rail_millivolts * 1000))) {
+                    return false;
+                }
+
+                rail->millivolts = rail_millivolts;
+                os::SleepThread(TimeSpan::FromMicroSeconds(50));
+            }
+
+            return true;
+        }
+
+        bool SetGpuDvfsFreq(Dvfs *dvfs, u64 freq) {
+            const s32 freq_index = FindFreqIndex(*dvfs, freq);
+
+            u64 table_hz = dvfs->freqs[freq_index];
+
+            if (!dvfs->access_enabled || dvfs->rail->suspended) {
+                /* We have no access, so the freq will be set after power on. */
+                dvfs->deferred_rate = table_hz;
+                return true;
+            }
+
+            const s32 voltage_index  = std::max(freq_index, dvfs->min_voltage_freq_index);
+            const s32 target_mv      = dvfs->millivolts[dvfs->rail->new_thermal_index * DvfsTableEntryCount + voltage_index];
+            const bool raise_voltage = target_mv > dvfs->rail->millivolts;
+
+            constexpr size_t GpuIndex = FindPllIndex("GPU");
+
+            /* if the voltage is raised, set it first. */
+            if (raise_voltage && !SetDvfsVoltage(dvfs->rail, target_mv)) {
+                return false;
+            }
+
+            /* Set the freq.  */
+            if (!SetPllClockSrcFreq(GpuIndex, table_hz / 1000, 0)) {
+                return false;
+            }
+
+            /* Set the voltage now if we're going down. */
+            if (!raise_voltage) {
+                SetDvfsVoltage(dvfs->rail, target_mv);
+            }
+
+            dvfs->cur_freq_index = freq_index;
+
+            return true;
+        }
+
+        bool SetPllCpuDvfsFreq(Dvfs *dvfs, s32 freq_index) {
+            /* Rail must not be suspended. */
+            AMS_ABORT_UNLESS(!dvfs->rail->suspended);
+
+            freq_index = std::min(freq_index, dvfs->max_pll_freq_index);
+            u64 table_hz = dvfs->freqs[freq_index];
+
+            /* Park the cpu on the pllp. */
+            if (!ConfigureSystemClock(ClkSystemInfoType_Cclk, ClkCclkSource_PllpOut4, 0, 0)) {
+                return false;
+            }
+
+            /* Try to actually set it. */
+            constexpr size_t Pllx0Index = FindPllIndex("PLLX0");
+            if (!SetPllClockSrcFreq(Pllx0Index, table_hz / 1000, 0)) {
+                return false;
+            }
+
+            if (dvfs->rail->regulator_always_on) {
+                u32 cpu_mv = dvfs->rail->override_millivolts;
+                if (cpu_mv == 0) {
+                    cpu_mv = dvfs->millivolts[freq_index];
+                }
+
+                if (!SetDvfsVoltage(dvfs->rail, cpu_mv)) {
+                    return false;
+                }
+            }
+
+            /* Configure pllx. */
+            if (!ConfigureSystemClock(ClkSystemInfoType_Cclk, ClkCclkSource_Pllx, 0, 0)) {
+                return false;
+            }
+
+            /* Try to disable cldvfs */
+            DisableClDvfs();
+
+            dvfs->cur_freq_index = freq_index;
+            return true;
+        }
+
+        bool EnterDfllMode(Dvfs *dvfs, u64 rate_hz) {
+            /* Set dfll clock source. */
+            if (!ConfigureSystemClock(ClkSystemInfoType_Cclk, ClkCclkSource_Dfll, 0, 0)) {
+                return false;
+            }
+
+            if (!SetClDvfsFreq(rate_hz)) {
+                return false;
+            }
+
+            dvfs->rail->dfll_mode = true;
+
+            /* Disable pllx. */
+            DisablePllX();
+
+            return true;
+        }
+
+        bool SetDfllCpuDvfsFreq(Dvfs *dvfs, s32 freq_index) {
+            u64 table_hz = dvfs->freqs[freq_index];
+
+            if (dvfs->rail->suspended) {
+                /* We can't set it currently. */
+                dvfs->deferred_rate = table_hz;
+                return true;
+            }
+
+            if (!SetClDvfsFreq(table_hz)) {
+                return false;
+            }
+
+            if (!dvfs->rail->dfll_mode && !EnterDfllMode(dvfs, table_hz)) {
+                return false;
+            }
+
+            dvfs->rail->millivolts = dvfs->dfll_millivolts[freq_index];
+            dvfs->cur_freq_index   = freq_index;
+
+            return true;
+        }
+
+        bool SetCpuDvfsFreq(Dvfs *dvfs, u64 freq) {
+            /* We require access */
+            AMS_ABORT_UNLESS(dvfs->access_enabled);
+
+            const s32 freq_index = FindFreqIndex(*dvfs, freq);
+
+            if (dvfs->use_dfll) {
+                return SetDfllCpuDvfsFreq(dvfs, freq_index);
+            } else {
+                return SetPllCpuDvfsFreq(dvfs, freq_index);;
+            }
+        }
+
+        Dvfs &GetDvfsByRailType(const DvfsRailType rail_type) {
+            switch (rail_type) {
+                case DvfsRailType_Cpu: return g_cpu_dvfs;
+                case DvfsRailType_Gpu: return g_gpu_dvfs;
+                case DvfsRailType_Soc: AMS_ABORT("TODO"); break;
+                AMS_UNREACHABLE_DEFAULT_CASE();
+            }
+        }
+
+    }
+
+    s32 FindFreqIndex(const Dvfs &dvfs, u64 freq) {
+        for (size_t i = 0; i < dvfs.num_freqs; ++i) {
+            /* Find the requested frequency. */
+            if (dvfs.freqs[i] >= freq) {
+                return i;
+            }
+        }
+
+        /* Freq not found, simply return the largest frequency index. */
+        return dvfs.num_freqs - 1;
+    }
+
+    bool SetDvfsFreq(DvfsRailType rail_type, u64 freq) {
+        Dvfs *dvfs = nullptr;
+        if (rail_type == DvfsRailType_Cpu) {
+            dvfs = std::addressof(g_cpu_dvfs);
+        } else if (rail_type == DvfsRailType_Gpu) {
+            dvfs = std::addressof(g_gpu_dvfs);
+        } else {
+            return false;
+        }
+
+        /* We have no freq to set. */
+        if (freq == 0 || dvfs->num_freqs == 0) {
+            return false;
+        }
+
+        /* Actually set the freqs. */
+        if (rail_type == DvfsRailType_Gpu) {
+            return SetGpuDvfsFreq(dvfs, freq);
+        } else {
+            return SetCpuDvfsFreq(dvfs, freq);
+        }
+    }
+
+    DvfsRail &GetDvfsRailByType(const DvfsRailType rail_type) {
+        switch (rail_type) {
+            case DvfsRailType_Cpu: return g_cpu_dvfs_rail;
+            case DvfsRailType_Gpu: return g_gpu_dvfs_rail;
+            case DvfsRailType_Soc: return g_soc_dvfs_rail;
+            AMS_UNREACHABLE_DEFAULT_CASE();
+        }
+    }
+
+    bool SetupDvfsDfllSelection(const DvfsRailType rail_type, const bool use_dfll) {
+        if (rail_type == DvfsRailType_Soc) {
+            return false;
+        }
+
+        Dvfs &dvfs = GetDvfsByRailType(rail_type);
+
+        dvfs.use_dfll = use_dfll;
+
+        return true;
     }
 
     void InitializeDvfs() {
@@ -647,6 +879,8 @@ namespace ams::pcv::clkrst {
         /* Initialize dvfs. */
         InitDvfsOne(g_cpu_dvfs);
         InitDvfsOne(g_gpu_dvfs);
+
+        InitializeClDvfs(g_cpu_dvfs);
     }
 
 }
