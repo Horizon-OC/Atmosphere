@@ -109,6 +109,10 @@ namespace ams::pcv::clkrst {
         return alignment.offset_uv + volt_code * alignment.step_uv;
     }
 
+    ALWAYS_INLINE bool IsVoltageAligned(u32 millivolts, const DvfsRailAlignment &alignment) {
+        return (millivolts * 1000 - alignment.offset_uv) % alignment.step_uv == 0;
+    }
+
     u32 GetMaxCvbFrequency(CvbTable &table);
 
 }

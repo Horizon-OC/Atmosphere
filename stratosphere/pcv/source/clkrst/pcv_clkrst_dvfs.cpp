@@ -26,6 +26,7 @@
 #include "pcv_clkrst_pll_data.hpp"
 #include "pcv_clkrst_pll_source.hpp"
 #include "pcv_clkrst_pmu.hpp"
+#include "pcv_clkrst_soc_dvfs.hpp"
 #include "pcv_clkrst_system_clock.hpp"
 
 namespace ams::pcv::clkrst {
@@ -347,6 +348,18 @@ namespace ams::pcv::clkrst {
             return reg::Read(g_fuse_mapping + FuseCpuSpeedoCalib);
         }
 
+        u32 GetGpuSpeedo() {
+            constexpr u32 FuseGpuSpeedoCalib = 0x130;
+
+            return reg::Read(g_fuse_mapping + FuseGpuSpeedoCalib);
+        }
+
+        u32 GetSocSpeedo() {
+            constexpr u32 FuseSocSpeedoCalib = 0x134;
+
+            return reg::Read(g_fuse_mapping + FuseSocSpeedoCalib);
+        }
+
         void HighBinTuneAdjustment(u32 cpu_speedo) {
             if (!IsMariko()) {
                 u32 tune1_low;
@@ -567,8 +580,7 @@ namespace ams::pcv::clkrst {
         }
 
         bool SetGpuDvfsData() {
-            constexpr u32 FuseGpuSpeedoCalib = 0x130;
-            const u32 gpu_speedo = reg::Read(g_fuse_mapping + FuseGpuSpeedoCalib);
+            const u32 gpu_speedo = GetGpuSpeedo();
 
             SetRailLimits(g_gpu_dvfs_rail);
 
@@ -617,39 +629,6 @@ namespace ams::pcv::clkrst {
                 bool valid_thermal_voltage_range = (rail->millivolts >= rail->thermal_limits[0].min_millivolts) && (rail->millivolts <= rail->thermal_limits[0].max_millivolts);
                 AMS_ABORT_UNLESS(valid_thermal_voltage_range);
             }
-        }
-
-        bool SetDvfsVoltage(DvfsRail *rail, s32 millivolts) {
-            s32 rail_millivolts = rail->millivolts;
-
-            if (rail->suspended) {
-                /* Suspended rail cannot be scaled up. */
-                return millivolts <= rail_millivolts;
-            }
-
-            rail->new_millivolts = millivolts;
-
-            s32 target_millivolts;
-            if (rail->enabled) {
-                target_millivolts = millivolts;
-            } else {
-                target_millivolts = rail->nominal_millivolts;
-            }
-
-            constexpr s32 MaxVoltageStepDownMv = 100;
-
-            while (rail_millivolts != target_millivolts) {
-                rail_millivolts = std::max(target_millivolts, rail_millivolts - MaxVoltageStepDownMv);
-
-                if (R_FAILED(T21xSetVoltage(rail->type, rail_millivolts * 1000))) {
-                    return false;
-                }
-
-                rail->millivolts = rail_millivolts;
-                os::SleepThread(TimeSpan::FromMicroSeconds(50));
-            }
-
-            return true;
         }
 
         bool SetGpuDvfsFreq(Dvfs *dvfs, u64 freq) {
@@ -830,6 +809,39 @@ namespace ams::pcv::clkrst {
         }
     }
 
+    bool SetDvfsVoltage(DvfsRail *rail, s32 millivolts) {
+        s32 rail_millivolts = rail->millivolts;
+
+        if (rail->suspended) {
+            /* Suspended rail cannot be scaled up. */
+            return millivolts <= rail_millivolts;
+        }
+
+        rail->new_millivolts = millivolts;
+
+        s32 target_millivolts;
+        if (rail->enabled) {
+            target_millivolts = millivolts;
+        } else {
+            target_millivolts = rail->nominal_millivolts;
+        }
+
+        constexpr s32 MaxVoltageStepDownMv = 100;
+
+        while (rail_millivolts != target_millivolts) {
+            rail_millivolts = std::max(target_millivolts, rail_millivolts - MaxVoltageStepDownMv);
+
+            if (R_FAILED(T21xSetVoltage(rail->type, rail_millivolts * 1000))) {
+                return false;
+            }
+
+            rail->millivolts = rail_millivolts;
+            os::SleepThread(TimeSpan::FromMicroSeconds(50));
+        }
+
+        return true;
+    }
+
     DvfsRail &GetDvfsRailByType(const DvfsRailType rail_type) {
         switch (rail_type) {
             case DvfsRailType_Cpu: return g_cpu_dvfs_rail;
@@ -880,7 +892,11 @@ namespace ams::pcv::clkrst {
         InitDvfsOne(g_cpu_dvfs);
         InitDvfsOne(g_gpu_dvfs);
 
+        /* Initialize cl-dvfs */
         InitializeClDvfs(g_cpu_dvfs);
+
+        /* Initialize soc dvfs */
+        InitializeSocDvfs(GetSocSpeedo(), is_mariko, g_soc_dvfs_rail);
     }
 
 }

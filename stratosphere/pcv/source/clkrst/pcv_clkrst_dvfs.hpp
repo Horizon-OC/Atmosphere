@@ -24,6 +24,8 @@ namespace ams::pcv::clkrst {
 
     struct Dvfs {
         const char *clock_name;
+        s32 speedo_id;
+        s32 process_id;
         s32 freqs_multiplier;
         u64 freqs[DvfsTableEntryCount];
         u64 deferred_rate;
@@ -31,6 +33,7 @@ namespace ams::pcv::clkrst {
         s32 *dfll_millivolts;
         DvfsRail *rail;
         s32 cur_freq_index;
+        s32 unk_13C;
         s32 min_voltage_freq_index;
         s32 max_pll_freq_index;
         bool access_enabled;
@@ -44,6 +47,7 @@ namespace ams::pcv::clkrst {
     DvfsRail &GetDvfsRailByType(const DvfsRailType rail_type);
     s32 FindFreqIndex(const Dvfs &dvfs, u64 freq);
     bool SetDvfsFreq(DvfsRailType rail_type, u64 freq);
+    bool SetDvfsVoltage(DvfsRail *rail, s32 millivolts);
     bool SetupDvfsDfllSelection(const DvfsRailType rail_type, const bool use_dfll);
     void InitializeDvfs();
 
