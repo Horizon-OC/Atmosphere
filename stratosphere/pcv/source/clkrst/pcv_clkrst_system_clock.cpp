@@ -23,7 +23,7 @@
 #include "pcv_clkrst_table_util.hpp"
 #include "pcv_clkrst_table_util.hpp"
 #include "pcv_clkrst_pll.hpp"
-#include "vapours/assert.hpp"
+#include "../pcv_hardware_type.hpp"
 
 namespace ams::pcv::clkrst {
 
@@ -263,6 +263,49 @@ namespace ams::pcv::clkrst {
             return true;
         }
 
+        u32 ReloadEmcFreq(const ClkSystemInfo &info) {
+            constexpr u32 SourceShift   = 29;
+            constexpr u32 DivisorMask   = 0xFF;
+            constexpr u32 DivisorBias   = 2;
+            constexpr u32 SourcePllmUd  = 4;
+            constexpr u32 SourcePllmbUd = 5;
+            constexpr u32 SourcePllmb   = 6;
+            constexpr u32 SourcePllpUd  = 7;
+            constexpr u32 SourcePllm    = 0;
+
+            constexpr ClkSourceId ParentIds[] = {
+                ClkSourceId_PllM,  ClkSourceId_PllC0,  ClkSourceId_PllP0,  ClkSourceId_ClkM,
+                ClkSourceId_PllM,  ClkSourceId_PllMB,  ClkSourceId_PllMB,  ClkSourceId_PllP0,
+            };
+
+            /* Read the register */
+            const u32 reg    = ReadCarReg(CLK_RST_CONTROLLER_CLK_SOURCE_EMC);
+            const u32 source = reg >> SourceShift;
+
+            if (!IsMariko()) {
+                if (source != SourcePllm && source != SourcePllmUd) {
+                    DisableMemoryPll(FindPllIndex("PLLM"));
+                }
+                if (source != SourcePllmbUd && source != SourcePllmb) {
+                    DisableMemoryPll(FindPllIndex("PLLMB"));
+                }
+            }
+
+            /* Reload clock sources */
+            ReloadSourceClocks();
+
+            u32 freq_khz = GetNodeFreq(ParentIds[source]);
+            if (source != SourcePllmUd && source != SourcePllmbUd && source != SourcePllpUd) {
+                freq_khz = (freq_khz * 2) / ((reg & DivisorMask) + DivisorBias);
+            }
+
+            /* Set the node freq. */
+            SetNodeFreq(static_cast<ClkSourceId>(info.source_id), freq_khz);
+
+            /* return the ram frequency. */
+            return freq_khz;
+        }
+
     }
 
     bool ConfigureSystemClock(ClkSystemInfoType type, u32 source, u32 dividend, u32 divisor) {
@@ -356,6 +399,25 @@ namespace ams::pcv::clkrst {
         }
 
         return false;
+    }
+
+    s32 GetSpecialClockModuleFreq(const ClkSystemInfoType type) {
+        /* Get system info */
+        ClkSystemInfo &info = GetClkSystemInfoTable()[type];
+
+        switch (type) {
+            case ClkSystemInfoType_Sclk:
+            case ClkSystemInfoType_Aclk: {
+                return info.source->freq_khz;
+            }
+            case ClkSystemInfoType_Emc: {
+                return ReloadEmcFreq(info);
+            }
+            default: {
+                /* Not implemented by neither us nor nintendo/nvidia. */
+                return -1;
+            }
+        }
     }
 
 }

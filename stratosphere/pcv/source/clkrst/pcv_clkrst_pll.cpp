@@ -21,6 +21,7 @@
 #include "pcv_clkrst_pll_data.hpp"
 #include "pcv_clkrst_settings.hpp"
 #include "pcv_clkrst_pll_source.hpp"
+#include "pcv_clkrst_mtc_timing_table_mariko.hpp"
 
 namespace ams::pcv::clkrst {
 
@@ -932,6 +933,26 @@ namespace ams::pcv::clkrst {
             SetupPllUT210(info);
         }
 
+        void SetupPllM(const ClkPllInfo &info, u32 pllmb_misc) {
+            constexpr u32 PllmMiscDefault = 0x10;
+
+            const bool is_pllm = (info.flags & PllInfoFlag_PllM) != 0;
+
+            WriteCarReg(info.misc_regs[0], is_pllm ? PllmMiscDefault : pllmb_misc);
+            AMS_UNUSED(ReadCarReg(info.misc_regs[0]));
+            SleepUs(5);
+
+            g_pll_setup_done[GetPllIndex(info)] = true;
+        }
+
+        void SetupPllMT210(const ClkPllInfo &info) {
+            SetupPllM(info, 0x10000);
+        }
+
+        void SetupPllMT210B01(const ClkPllInfo &info) {
+            SetupPllM(info, 0x10000000);
+        }
+
     }
 
     void InitializePll(bool is_mariko) {
@@ -1052,6 +1073,239 @@ namespace ams::pcv::clkrst {
         new_reg = reg | enable_bits;
         if (new_reg != reg) {
             WriteClkReg(info.out_reg, new_reg);
+        }
+    }
+
+    namespace {
+
+        constexpr u32 PllmMisc2LckdetEnable  = BIT(4);
+        constexpr u32 PllmbMisc1LckdetEnable = BIT(28);
+
+        bool IsSameEmcPll(u32 next_2x, u32 prev_2x) {
+            if (next_2x == prev_2x) {
+                return true;
+            } else if ((next_2x == PLLM_OUT0 || next_2x == PLLM_UD) && (prev_2x == PLLM_OUT0 || prev_2x == PLLM_UD)) {
+                return true;
+            } else {
+                return false;
+            }
+        }
+
+        u32 AdjustEmcClockSourcePll(u32 clk_src, bool is_pllmb) {
+            if (is_pllmb) {
+                switch (reg::GetField(clk_src, CLK_RST_REG_BITS_MASK(CLK_SOURCE_EMC_EMC_2X_CLK_SRC))) {
+                    case PLLM_OUT0:
+                        reg::SetField(clk_src, CLK_RST_REG_BITS_VALUE(CLK_SOURCE_EMC_EMC_2X_CLK_SRC, PLLMB_OUT0));
+                        break;
+                    case PLLM_UD:
+                        reg::SetField(clk_src, CLK_RST_REG_BITS_VALUE(CLK_SOURCE_EMC_EMC_2X_CLK_SRC, PLLMB_UD));
+                        break;
+                }
+            }
+
+            return clk_src;
+        }
+
+        void CalculatePllmDividers(u32 rate_khz, u32 emc_divisor, u32 &out_divm, u32 &out_divn, u32 &out_divp) {
+            constexpr u32 OscKhz        = 38400;
+            constexpr u32 MaxDivM       = 0xFF;
+            constexpr u32 MaxDivN       = 0xFF;
+            constexpr u32 MaxDivP       = 5;
+            constexpr int VcoMinMhz     = 802;
+            constexpr float VcoFloorMhz = 500.0f;
+
+            const auto SelectCompareMhz = [](u32 khz) -> float {
+                const u32 half_rem    = khz % (OscKhz / 2);
+                const u32 quarter_rem = khz % (OscKhz / 4);
+                const u32 third_rem   = khz % (OscKhz / 3);
+
+                if (half_rem <= third_rem) {
+                    return static_cast<float>(OscKhz * (half_rem <= quarter_rem ? 0.5 : 0.25) / 1000.0);
+                } else if (quarter_rem <= third_rem) {
+                    return static_cast<float>(OscKhz * 0.25 / 1000.0);
+                } else {
+                    return static_cast<float>(OscKhz / 3.0 / 1000.0);
+                }
+            };
+
+            const float osc_mhz  = static_cast<float>(OscKhz / 1000.0);
+            const float rate_mhz = static_cast<float>(rate_khz / 1000.0);
+            const double ratio   = ((emc_divisor >> 1) + 1) + (emc_divisor & 1) * 0.5;
+
+            const auto CalculateDivN = [&](u32 divm, u32 divp) -> u32 {
+                return static_cast<u32>(std::rint(ratio * (rate_mhz * static_cast<float>(divm) * static_cast<float>(divp + 1)) / osc_mhz));
+            };
+
+            u32 divm = std::min(static_cast<u32>(osc_mhz / SelectCompareMhz(rate_khz)), MaxDivM);
+            u32 divp = 0;
+            u32 divn = CalculateDivN(divm, divp);
+
+            float vco_numerator = osc_mhz * static_cast<float>(divn);
+            while (static_cast<int>(static_cast<double>(vco_numerator) / divm) < VcoMinMhz) {
+                ++divp;
+                divm = static_cast<u32>(osc_mhz / SelectCompareMhz((divp + 1) * rate_khz));
+                divn = CalculateDivN(divm, divp);
+                AMS_ABORT_UNLESS(divp <= MaxDivP);
+
+                vco_numerator = osc_mhz * static_cast<float>(divn);
+            }
+
+            if (divn > MaxDivN && divm > 1) {
+                divm = 1;
+            }
+
+            if (vco_numerator / static_cast<float>(divm) < VcoFloorMhz) {
+                divn = CalculateDivN(divm, divp);
+            }
+
+            out_divm = divm & 0xFF;
+            out_divn = divn & 0xFF;
+            out_divp = divp & 0x1F;
+        }
+
+        void SetPllEnableBit(const ClkPllInfo &info) {
+            WriteCarReg(info.base_reg, ReadCarReg(info.base_reg) | BIT(info.enable_bit));
+        }
+
+        void WaitForPllLock(const ClkPllInfo &info) {
+            while ((ReadCarReg(info.base_reg) & BIT(info.lock_bit)) == 0) { /* ... */ }
+        }
+
+    }
+
+    bool IsPllmReprogramRequired(u32 next_rate_khz, u32 next_clk_src, u32 prev_rate_khz, u32 prev_clk_src) {
+        constexpr size_t PllmIndex  = FindPllIndex("PLLM");
+        constexpr size_t PllmbIndex = FindPllIndex("PLLMB");
+
+        /* Get the current divp value. */
+        u32 pll_p = 0;
+        switch (reg::GetField(ReadCarReg(CLK_RST_CONTROLLER_CLK_SOURCE_EMC), CLK_RST_REG_BITS_MASK(CLK_SOURCE_EMC_EMC_2X_CLK_SRC))) {
+            case PLLM_UD:
+            case PLLM_OUT0: {
+                const ClkPllInfo &info = GetPllInfoTable()[PllmIndex];
+                pll_p = (ReadCarReg(info.base_reg) & info.p_div_mask) >> info.p_div_shift;
+                break;
+            }
+            case PLLMB_UD:
+            case PLLMB_OUT0: {
+                const ClkPllInfo &info = GetPllInfoTable()[PllmbIndex];
+                pll_p = (ReadCarReg(info.base_reg) & info.p_div_mask) >> info.p_div_shift;
+                break;
+            }
+            default:
+                break;
+        }
+
+        /* Check pll divp. */
+        AMS_ABORT_UNLESS(pll_p <= 5);
+
+        /* Get clk src/divisor. */
+        const u32 next_2x  = reg::GetField(next_clk_src, CLK_RST_REG_BITS_MASK(CLK_SOURCE_EMC_EMC_2X_CLK_SRC));
+        const u32 prev_2x  = reg::GetField(prev_clk_src, CLK_RST_REG_BITS_MASK(CLK_SOURCE_EMC_EMC_2X_CLK_SRC));
+        u32 next_div = reg::GetField(next_clk_src, CLK_RST_REG_BITS_MASK(CLK_SOURCE_EMC_EMC_2X_CLK_DIVISOR));
+        u32 prev_div = reg::GetField(prev_clk_src, CLK_RST_REG_BITS_MASK(CLK_SOURCE_EMC_EMC_2X_CLK_DIVISOR));
+
+        /* Update divisor, if necessary. */
+        if (next_2x == PLLM_UD || next_2x == PLLMB_UD) {
+            next_div = 0;
+        }
+        if (prev_2x == PLLM_UD || prev_2x == PLLMB_UD) {
+            prev_div = 0;
+        }
+
+        /* If the pll is different, reprogramming is necessary. */
+        if (!IsSameEmcPll(next_2x, prev_2x)) {
+            return true;
+        }
+
+        /* Return whether the ratios are different. */
+        const float next_freq = next_rate_khz * (1 + (next_div >> 1) + (0.5 * (next_div & 1))) * (pll_p + 1);
+        const float prev_freq = prev_rate_khz * (1 + (prev_div >> 1) + (0.5 * (prev_div & 1))) * (pll_p + 1);
+
+        const float ratio = prev_freq / next_freq;
+
+        return ratio > 1.01 || ratio < 0.99;
+    }
+
+    u32 ProgramPllm(u32 next_rate_khz, u32 next_clk_src, bool is_pllmb) {
+        constexpr size_t PllmIndex  = FindPllIndex("PLLM");
+        constexpr size_t PllmbIndex = FindPllIndex("PLLMB");
+
+        u32 divm, divn, divp;
+        CalculatePllmDividers(next_rate_khz, reg::GetField(next_clk_src, CLK_RST_REG_BITS_MASK(CLK_SOURCE_EMC_EMC_2X_CLK_DIVISOR)), divm, divn, divp);
+
+        const ClkPllInfo &info = GetPllInfoTable()[is_pllmb ? PllmbIndex : PllmIndex];
+
+        /* Set divisors. */
+        WriteCarReg(info.base_reg, SetPllDivs(info, 0, divp, divn, divm));
+        AMS_UNUSED(ReadCarReg(info.base_reg));
+
+        /* Set LKCDET. */
+        if (!is_pllmb) {
+            WriteCarReg(info.misc_regs[0], ReadCarReg(info.misc_regs[0]) | PllmMisc2LckdetEnable);
+        }
+
+        /* Set enable. */
+        SetPllEnableBit(info);
+
+        /* Adjust next clock source. */
+        next_clk_src = AdjustEmcClockSourcePll(next_clk_src, is_pllmb);
+
+        /* Wait for pll to lock. */
+        WaitForPllLock(info);
+
+        return next_clk_src;
+    }
+
+    u32 ProgramPllm(u32 next_rate_khz, u32 next_clk_src, u32 ret_clk_src, bool is_pllmb, const mariko::EmcDvfsTimingTable &timing) {
+        constexpr size_t PllmIndex  = FindPllIndex("PLLM");
+        constexpr size_t PllmbIndex = FindPllIndex("PLLMB");
+
+        AMS_UNUSED(next_rate_khz, next_clk_src);
+
+        const ClkPllInfo &info = GetPllInfoTable()[is_pllmb ? PllmbIndex : PllmIndex];
+
+        /* Set divisors. */
+        WriteCarReg(info.base_reg, SetPllDivs(info, 0, timing.pllmb_divp & 1, timing.pllmb_divn & 0xFF, timing.pllmb_divm & 0xFF));
+        AMS_UNUSED(ReadCarReg(info.base_reg));
+
+        /* Set LKCDET. */
+        WriteCarReg(info.misc_regs[0], ReadCarReg(info.misc_regs[0]) | (is_pllmb ? PllmbMisc1LckdetEnable : PllmMisc2LckdetEnable));
+
+        /* Set spread spectrum. */
+        const u32 ss_cfg   = is_pllmb ? timing.pllmb_ss_cfg   : timing.pllm_ss_cfg;
+        const u32 ss_ctrl1 = is_pllmb ? timing.pllmb_ss_ctrl1 : timing.pllm_ss_ctrl1;
+        const u32 ss_ctrl2 = is_pllmb ? timing.pllmb_ss_ctrl2 : timing.pllm_ss_ctrl2;
+        if ((timing.pll_en_ssc & 1) != 0) {
+            WriteCarReg(info.misc_regs[1], ss_cfg);
+            WriteCarReg(info.misc_regs[2], ss_ctrl1);
+            WriteCarReg(info.misc_regs[3], ss_ctrl2);
+        } else {
+            WriteCarReg(info.misc_regs[1], ss_cfg   & 0xBFFFFFFF);
+            WriteCarReg(info.misc_regs[3], ss_ctrl2 & 0x0000FFFF);
+        }
+
+        /* Set enable. */
+        SetPllEnableBit(info);
+
+        /* Adjust the returned clock source. */
+        const u32 clk_src = AdjustEmcClockSourcePll(ret_clk_src, is_pllmb);
+
+        /* Wait for pll to lock. */
+        WaitForPllLock(info);
+
+        return clk_src;
+    }
+
+    void DisableMemoryPll(size_t pll_index) {
+        const ClkPllInfo &info = GetPllInfoTable()[pll_index];
+
+        if (!IsMariko()) {
+            WritePllReg(info.base_reg, ReadCarReg(info.base_reg) & ~BIT(info.enable_bit));
+        }
+
+        if (!IsPllSetupDone(info)) {
+            info.param->setup_fn(info);
         }
     }
 

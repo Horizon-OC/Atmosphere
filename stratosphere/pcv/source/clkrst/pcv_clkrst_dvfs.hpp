@@ -33,7 +33,7 @@ namespace ams::pcv::clkrst {
         s32 *dfll_millivolts;
         DvfsRail *rail;
         s32 cur_freq_index;
-        s32 unk_13C;
+        s32 prev_freq_index;
         s32 min_voltage_freq_index;
         s32 max_pll_freq_index;
         bool access_enabled;

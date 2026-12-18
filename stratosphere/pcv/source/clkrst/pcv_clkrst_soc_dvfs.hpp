@@ -20,6 +20,15 @@
 
 namespace ams::pcv::clkrst {
 
+    enum SocDvfsMode {
+        SocDvfsMode_Init      = 0,
+        SocDvfsMode_Update    = 1,
+        SocDvfsMode_Recompute = 2,
+    };
+
+    u32 GetProcessId();
+    Dvfs *GetSocDvfs(const char *clock_name);
+    bool UpdateSocDvfs(Dvfs &dvfs, s32 freq_index, SocDvfsMode mode);
     void InitializeSocDvfs(u32 soc_speedo, bool is_mariko, DvfsRail &soc_rail);
 
 }

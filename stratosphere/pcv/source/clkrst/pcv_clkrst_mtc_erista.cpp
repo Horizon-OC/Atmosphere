@@ -1,0 +1,2740 @@
+/*
+ * Copyright (c) Atmosphère-NX
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <stratosphere.hpp>
+#include "pcv_clkrst_mtc.hpp"
+#include "pcv_clkrst_car.hpp"
+#include "pcv_clkrst_mtc_diff.hpp"
+#include "pcv_clkrst_mtc_timing_table_erista.hpp"
+#include "pcv_clkrst_pll.hpp"
+#include "vapours/assert.hpp"
+
+namespace ams::pcv::clkrst {
+
+    namespace {
+        #include "pcv_clkrst_mtc_tables_erista.inc"
+        #include "pcv_clkrst_mtc_ram_training_pattern.inc"
+
+        using Table = erista::EmcDvfsTimingTable;
+
+        constexpr size_t MtcTableCount = 5;
+        Table *mtc_table = reinterpret_cast<Table *>(t210_sdev_emc_table);
+        static_assert(sizeof(t210_sdev_emc_table) / sizeof(Table) == MtcTableCount, "Corrupt mtc table!");
+
+        #define DECLARE_OFFSET_HANDLER(BASE, REG, NAME) REG,
+        #define DECLARE_REGISTER_HANDLER(BASE, REG, NAME) BASE##_BASE + REG,
+
+        constexpr inline const u16 BurstRegistersOffsets[] = {
+            FOREACH_BURST_REG_ERISTA(DECLARE_OFFSET_HANDLER)
+        };
+
+        constexpr inline const u32 TrimRegisters[] = {
+            FOREACH_TRIM_REG(DECLARE_REGISTER_HANDLER)
+        };
+
+        constexpr inline const u32 BurstMcRegisters[] = {
+            FOREACH_BURST_MC_REG(DECLARE_REGISTER_HANDLER)
+        };
+
+        constexpr inline const u32 LaScaleRegisters[] = {
+            FOREACH_LA_SCALE_REG(DECLARE_REGISTER_HANDLER)
+        };
+
+        constexpr inline const u32 PerChannelTrimRegisters[] = {
+            FOREACH_PER_CHANNEL_TRIM_REG(DECLARE_REGISTER_HANDLER)
+        };
+
+        constexpr inline const u32 PerChannelBurstRegisters[] = {
+            FOREACH_PER_CHANNEL_BURST_REG(DECLARE_REGISTER_HANDLER)
+        };
+
+        constexpr inline const u32 PerChannelVrefRegisters[] = {
+            FOREACH_PER_CHANNEL_VREF_REG(DECLARE_REGISTER_HANDLER)
+        };
+
+        constexpr inline const u32 PerChannelTrainingModRegisters[] = {
+            FOREACH_PER_CHANNEL_TRAINING_MOD_REG(DECLARE_REGISTER_HANDLER)
+        };
+
+        constexpr inline const u16 PeriodicCompensationRegisters[] = {
+            EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_0,
+            EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_1,
+            EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_2,
+            EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_3,
+            EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_0,
+            EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_1,
+            EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_2,
+            EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_3,
+            EMC_DATA_BRLSHFT_0,
+            EMC_DATA_BRLSHFT_1
+        };
+
+        const MtcTableDiff *GetMtcTableDiff(DramId dram_id) {
+            switch (dram_id) {
+                case ICOSA_4GB_MICRON_MT53B512M32D2NP_062_WTC:
+                case ICOSA_4GB_SAMSUNG_K4F6E304HB_MGCH:
+                case ICOSA_6GB_SAMSUNG_K4FHE3D4HM_MGCH:
+                case ICOSA_8GB_SAMSUNG_K4FBE3D4HM_MGXX: {
+                    return nullptr;
+                }
+                case ICOSA_4GB_HYNIX_H9HCNNNBPUMLHR_NLE: {
+                    return T210SdevEmcDvfsTableH4gb01_Diffs;
+                }
+                AMS_UNREACHABLE_DEFAULT_CASE();
+            }
+        }
+    }
+
+    void InitializeEristaMtcTables(MtcOpsImpl<EristaMtcOps> &mtc_ops, DramId dram_id) {
+        /* Get the diff */
+        const MtcTableDiff *mtc_diff = GetMtcTableDiff(dram_id);
+
+        std::span table_span      = { mtc_table, MtcTableCount };
+        const std::span diff_span = { mtc_diff,  MtcTableCount };
+
+        /* Apply the diffs */
+        if (mtc_diff != nullptr) {
+            ApplyMtcDiff<Table>(table_span, diff_span);
+        }
+
+        /* Initialize the ops */
+        mtc_ops.Initialize(table_span);
+    }
+
+    u32 EristaMtcOps::ActualOscClocks(u32 in) {
+        if (in < 0x40) {
+            return in * 0x10;
+        } else if (in < 0x80) {
+            return 0x800;
+        } else if (in < 0xC0) {
+            return 0x1000;
+        } else {
+            return 0x2000;
+        }
+    }
+
+    u32 EristaMtcOps::GetDllState(Table &timing) {
+        return (!(timing.emc_emrs & 0x1)) ? DLL_ON : DLL_OFF;
+    }
+
+    void EristaMtcOps::SetShadowBypass(u32 val) {
+        reg::ReadWrite(s_emc_mapping + EMC_DBG, EMC_REG_BITS_VALUE(DBG_WRITE_MUX, val));
+    }
+
+    void EristaMtcOps::CcfifoWrite(u32 addr, u32 data, u32 wait) {
+        reg::Write(s_emc_mapping + EMC_CCFIFO_DATA, data);
+        reg::Write(s_emc_mapping + EMC_CCFIFO_ADDR, (addr & 0xFFFF) | ((wait & 0x7FFF) << 16) | 0x80000000);
+    }
+
+    int EristaMtcOps::WaitForUpdate(u32 reg_offset, u32 mask, bool updated, u32 fbio_cfg7) {
+        constexpr int StatusUpdateTimeout = 1000;
+
+        int result = 0;
+
+        if (true /* reg::HasValue(fbio_cfg7, EMC_REG_BITS_ENUM(FBIO_CFG7_CH0_ENABLE, ENABLE)) */) {
+            bool success = false;
+            for (int i = 0; i < StatusUpdateTimeout; ++i) {
+                if (((reg::Read(s_emc_mapping + reg_offset) & mask) != 0) == updated) {
+                    success = true;
+                    break;
+                }
+                SleepUs(1);
+            }
+            result |= success ? 0 : 4;
+        }
+
+        if (reg::GetField(fbio_cfg7, EMC_REG_BITS_MASK(FBIO_CFG7_CH1_ENABLE)) == EMC_FBIO_CFG7_CH1_ENABLE_ENABLE) {
+            bool success = false;
+            for (int i = 0; i < StatusUpdateTimeout; ++i) {
+                if (((reg::Read(s_emc1_mapping + reg_offset) & mask) != 0) == updated) {
+                    success = true;
+                    break;
+                }
+                SleepUs(1);
+            }
+            result |= success ? 0 : 4;
+        }
+
+        return result;
+    }
+
+    void EristaMtcOps::TimingUpdate(u32 fbio_cfg7) {
+        /* Trigger the timing update event. */
+        reg::Write(s_emc_mapping + EMC_TIMING_CONTROL, 1);
+
+        /* Wait for the update to finish. */
+        WaitForUpdate(EMC_EMC_STATUS, 0x800000, false, fbio_cfg7);
+    }
+
+    void EristaMtcOps::ChangeDllSrc(Table &dst_timing, u32 next_clk_src) {
+        u32 dll_setting = ((next_clk_src & 0xE00000FF) | (dst_timing.dll_clk_src & 0x1FFFFF00)) & 0xFFFFF3FF;
+        switch (reg::GetField(next_clk_src, CLK_RST_REG_BITS_MASK(CLK_SOURCE_EMC_EMC_2X_CLK_SRC))) {
+            case PLLMB_UD:
+                dll_setting |= 0x400; /* PLLM_VCOB */
+                break;
+            case PLLM_UD:
+                dll_setting |= 0x000; /* PLLM_VCOA */
+                break;
+            default:
+                dll_setting |= 0x800; /* EMC_DLL_SWITCH_OUT */
+                break;
+        }
+
+        WriteCarReg(CLK_RST_CONTROLLER_CLK_SOURCE_EMC_DLL, dll_setting);
+        AMS_UNUSED(ReadCarReg(CLK_RST_CONTROLLER_CLK_OUT_ENB_X));
+        SleepUs(2);
+
+        if (dst_timing.clk_out_enb_x_0_clk_enb_emc_dll) {
+            WriteCarReg(CLK_RST_CONTROLLER_CLK_ENB_X_SET, reg::Encode(CLK_RST_REG_BITS_ENUM(CLK_ENB_X_CLK_ENB_EMC_DLL, ENABLE)));
+        } else {
+            WriteCarReg(CLK_RST_CONTROLLER_CLK_ENB_X_CLR, reg::Encode(CLK_RST_REG_BITS_ENUM(CLK_ENB_X_CLK_ENB_EMC_DLL, ENABLE)));
+        }
+        AMS_UNUSED(ReadCarReg(CLK_RST_CONTROLLER_CLK_OUT_ENB_X));
+        SleepUs(2);
+    }
+
+    u32 EristaMtcOps::DllPrelock(Table &dst_timing, bool training_enabled, u32 next_clk_src) {
+        /* Check for dual channel LPDDR4 */
+        u32 fbio_cfg7 = reg::Read(s_emc_mapping + EMC_FBIO_CFG7);
+
+        uint32_t emc_dig_dll_status = 0;
+        uint32_t emc_cfg_dig_dll = (reg::Read(s_emc1_mapping + EMC_CFG_DIG_DLL) & 0xFFFFF824) | 0x3C8;
+
+        /* Update EMC_CFG_DIG_DLL_0 */
+        reg::Write(s_emc_mapping + EMC_CFG_DIG_DLL, emc_cfg_dig_dll);
+
+        /* Request a timing update event */
+        TimingUpdate(fbio_cfg7);
+
+        /* Wait until CFG_DLL_EN is cleared for EMC */
+        WaitForUpdate(EMC_CFG_DIG_DLL, 0x1, false, fbio_cfg7);
+
+        reg::Write(s_emc_mapping + EMC_DLL_CFG_0, dst_timing.burst_regs.emc_dll_cfg_0);
+        reg::Write(s_emc_mapping + EMC_DLL_CFG_1, dst_timing.burst_regs.emc_dll_cfg_1);
+
+        /* Configure the clock and reset controller for EMC DLL */
+        ChangeDllSrc(dst_timing, next_clk_src);
+
+        /* Enable DLL */
+        reg::SetBits(s_emc_mapping + EMC_CFG_DIG_DLL, 0x1);
+
+        /* Request a timing update event */
+        TimingUpdate(fbio_cfg7);
+
+        /* Wait until CFG_DLL_EN is set for EMC */
+        WaitForUpdate(EMC_CFG_DIG_DLL, 0x1, true, fbio_cfg7);
+
+        /* Wait until DLL_PRIV_UPDATED or DLL_LOCK have been cleared */
+        do {
+            emc_dig_dll_status = reg::Read(s_emc_mapping + EMC_DIG_DLL_STATUS);
+        } while ((~emc_dig_dll_status & 0x28000) != 0);
+
+        if (training_enabled) {
+            /* Set WRITE_MUX to ACTIVE */
+            SetShadowBypass(ACTIVE);
+
+            /* Disable DLL */
+            reg::ClearBits(s_emc_mapping + EMC_CFG_DIG_DLL, 0x1);
+
+            /* Set WRITE_MUX to ASSEMBLY */
+            SetShadowBypass(ASSEMBLY);
+
+            /* Wait until CFG_DLL_EN is cleared for EMC */
+            WaitForUpdate(EMC_CFG_DIG_DLL, 0x1, false, fbio_cfg7);
+        }
+
+        /* Return the DLL_OUT value */
+        return (reg::Read(s_emc1_mapping + EMC_DIG_DLL_STATUS) & 0x7FF);
+    }
+
+    void EristaMtcOps::DllDisable(u32 fbio_cfg7) {
+        /* Disable dll. */
+        reg::ClearBits(s_emc_mapping + EMC_CFG_DIG_DLL, 0x1);
+
+        /* Request a timing update event */
+        TimingUpdate(fbio_cfg7);
+
+        /* Wait until CFG_DLL_EN is cleared. */
+        WaitForUpdate(EMC_CFG_DIG_DLL, 0x1, false, fbio_cfg7);
+    }
+
+    void EristaMtcOps::DllEnableStall(u32 fbio_cfg7) {
+        /* Enable DLL */
+        uint32_t emc_cfg_dig_dll = (reg::Read(s_emc_mapping + EMC_CFG_DIG_DLL) & 0xFFFFFF24) | 0x89;
+        reg::Write(s_emc_mapping + EMC_CFG_DIG_DLL, emc_cfg_dig_dll);
+
+        /* Request a timing update event */
+        TimingUpdate(fbio_cfg7);
+
+        /* Wait until CFG_DLL_EN is set for EMC */
+        WaitForUpdate(EMC_CFG_DIG_DLL, 0x1, true, fbio_cfg7);
+    }
+
+    void EristaMtcOps::StartPeriodicCompensation() {
+        reg::Write(s_emc_mapping + EMC_MPC, 0x4B);
+        reg::Read(s_emc_mapping + EMC_MPC);
+    }
+
+    u32 EristaMtcOps::UpdateClockTreeDelay(Table &src_timing, Table &dst_timing, u32 dram_dev_num, u32 fbio_cfg7, int type) {
+        uint32_t mrr_req = 0, mrr_data = 0;
+        uint32_t temp0_0 = 0, temp0_1 = 0, temp1_0 = 0, temp1_1 = 0;
+        int tdel = 0, tmdel = 0, adel = 0;
+        uint32_t cval;
+        uint32_t src_timing_rate_mhz = (src_timing.rate_khz / 1000);
+        uint32_t dst_timing_rate_mhz = (dst_timing.rate_khz / 1000);
+        bool dvfs_pt1 = (type == DVFS_PT1);
+        bool training_pt1 = (type == TRAINING_PT1);
+        bool dvfs_update = (type == DVFS_UPDATE);
+        bool training_update = (type == TRAINING_UPDATE);
+        bool periodic_training_update = (type == PERIODIC_TRAINING_UPDATE);
+
+        const bool dual_channel = reg::GetField(fbio_cfg7, EMC_REG_BITS_MASK(FBIO_CFG7_CH1_ENABLE)) == EMC_FBIO_CFG7_CH1_ENABLE_ENABLE;
+
+        /* Dev0 MSB. */
+        if (dvfs_pt1 || training_pt1 || periodic_training_update) {
+            mrr_req = ((2 << 30) | (19 << 16));
+            reg::Write(s_emc_mapping + EMC_MRR, mrr_req);
+
+            WaitForUpdate(EMC_EMC_STATUS, 0x100000, true, fbio_cfg7);
+
+            mrr_data = ((reg::Read(s_emc_mapping + EMC_MRR) & 0xFFFF) << 0);
+
+            temp0_0 = ((mrr_data & 0xff) << 8);
+            temp0_1 = (mrr_data & 0xff00);
+
+            if (dual_channel) {
+                mrr_data = ((reg::Read(s_emc1_mapping + EMC_MRR) & 0xFFFF) << 0);
+                temp1_0 = ((mrr_data & 0xff) << 8);
+                temp1_1 = (mrr_data & 0xff00);
+            }
+
+            /* Dev0 LSB. */
+            mrr_req = ((mrr_req & ~0xFF0000) | (18 << 16));
+            reg::Write(s_emc_mapping + EMC_MRR, mrr_req);
+
+            WaitForUpdate(EMC_EMC_STATUS, 0x100000, true, fbio_cfg7);
+
+            mrr_data = ((reg::Read(s_emc_mapping + EMC_MRR) & 0xFFFF) << 0);
+
+            temp0_0 |= (mrr_data & 0xff);
+            temp0_1 |= ((mrr_data & 0xff00) >> 8);
+
+            if (dual_channel) {
+                mrr_data = ((reg::Read(s_emc1_mapping + EMC_MRR) & 0xFFFF) << 0);
+                temp1_0 |= (mrr_data & 0xff);
+                temp1_1 |= ((mrr_data & 0xff00) >> 8);
+            }
+        }
+
+        cval = ((1000000 * ActualOscClocks(src_timing.run_clocks)) / (src_timing_rate_mhz * 2 * temp0_0));
+
+        if (dvfs_pt1 || training_pt1)
+            __INCREMENT_PTFV(c0d0u0, cval);
+        else if (dvfs_update)
+            __AVERAGE_PTFV(c0d0u0);
+        else if (training_update)
+            __AVERAGE_WRITE_PTFV(c0d0u0);
+        else if (periodic_training_update)
+            __WEIGHTED_UPDATE_PTFV(c0d0u0, cval);
+
+        if (dvfs_update || training_update || periodic_training_update) {
+            tdel = (dst_timing.current_dram_clktree_c0d0u0 - __MOVAVG_AC(dst_timing, c0d0u0));
+            tmdel = (tdel < 0) ? -1 * tdel : tdel;
+            adel = tmdel;
+            if ((tmdel * 128 * dst_timing_rate_mhz / 1000000) > dst_timing.tree_margin)
+                dst_timing.current_dram_clktree_c0d0u0 = __MOVAVG_AC(dst_timing, c0d0u0);
+        }
+
+        cval = ((1000000 * ActualOscClocks(src_timing.run_clocks)) /
+            (src_timing_rate_mhz * 2 * temp0_1));
+
+        if (dvfs_pt1 || training_pt1)
+            __INCREMENT_PTFV(c0d0u1, cval);
+        else if (dvfs_update)
+            __AVERAGE_PTFV(c0d0u1);
+        else if (training_update)
+            __AVERAGE_WRITE_PTFV(c0d0u1);
+        else if (periodic_training_update)
+            __WEIGHTED_UPDATE_PTFV(c0d0u1, cval);
+
+        if (dvfs_update || training_update || periodic_training_update) {
+            tdel = dst_timing.current_dram_clktree_c0d0u1 - __MOVAVG_AC(dst_timing, c0d0u1);
+            tmdel = (tdel < 0) ? -1 * tdel : tdel;
+
+            if (tmdel > adel)
+                adel = tmdel;
+
+            if ((tmdel * 128 * dst_timing_rate_mhz / 1000000) > dst_timing.tree_margin)
+                dst_timing.current_dram_clktree_c0d0u1 = __MOVAVG_AC(dst_timing, c0d0u1);
+        }
+
+        if (dual_channel) {
+            cval = ((1000000 * ActualOscClocks(src_timing.run_clocks)) / (src_timing_rate_mhz * 2 * temp1_0));
+
+            if (dvfs_pt1 || training_pt1)
+                __INCREMENT_PTFV(c1d0u0, cval);
+            else if (dvfs_update)
+                __AVERAGE_PTFV(c1d0u0);
+            else if (training_update)
+                __AVERAGE_WRITE_PTFV(c1d0u0);
+            else if (periodic_training_update)
+                __WEIGHTED_UPDATE_PTFV(c1d0u0, cval);
+
+            if (dvfs_update || training_update || periodic_training_update) {
+                tdel = dst_timing.current_dram_clktree_c1d0u0 - __MOVAVG_AC(dst_timing, c1d0u0);
+                tmdel = (tdel < 0) ? -1 * tdel : tdel;
+
+                if (tmdel > adel)
+                    adel = tmdel;
+
+                if ((tmdel * 128 * dst_timing_rate_mhz / 1000000) > dst_timing.tree_margin)
+                    dst_timing.current_dram_clktree_c1d0u0 = __MOVAVG_AC(dst_timing, c1d0u0);
+            }
+
+            cval = ((1000000 * ActualOscClocks(src_timing.run_clocks)) / (src_timing_rate_mhz * 2 * temp1_1));
+
+            if (dvfs_pt1 || training_pt1)
+                __INCREMENT_PTFV(c1d0u1, cval);
+            else if (dvfs_update)
+                __AVERAGE_PTFV(c1d0u1);
+            else if (training_update)
+                __AVERAGE_WRITE_PTFV(c1d0u1);
+            else if (periodic_training_update)
+                __WEIGHTED_UPDATE_PTFV(c1d0u1, cval);
+
+            if (dvfs_update || training_update || periodic_training_update) {
+                tdel = dst_timing.current_dram_clktree_c1d0u1 - __MOVAVG_AC(dst_timing, c1d0u1);
+                tmdel = (tdel < 0) ? -1 * tdel : tdel;
+
+                if (tmdel > adel)
+                    adel = tmdel;
+
+                if ((tmdel * 128 * dst_timing_rate_mhz / 1000000) > dst_timing.tree_margin)
+                    dst_timing.current_dram_clktree_c1d0u1 = __MOVAVG_AC(dst_timing, c1d0u1);
+            }
+        }
+
+        if (dram_dev_num != TWO_RANK)
+            return adel;
+
+        /* Dev1 MSB. */
+        if (dvfs_pt1 || training_pt1 || periodic_training_update) {
+            mrr_req = ((1 << 30) | (19 << 16));
+            reg::Write(s_emc_mapping + EMC_MRR, mrr_req);
+
+            WaitForUpdate(EMC_EMC_STATUS, 0x100000, true, fbio_cfg7);
+
+            mrr_data = ((reg::Read(s_emc_mapping + EMC_MRR) & 0xFFFF) << 0);
+
+            temp0_0 = ((mrr_data & 0xff) << 8);
+            temp0_1 = (mrr_data & 0xff00);
+
+            if (dual_channel) {
+                mrr_data = ((reg::Read(s_emc1_mapping + EMC_MRR) & 0xFFFF) << 0);
+                temp1_0 = ((mrr_data & 0xff) << 8);
+                temp1_1 = (mrr_data & 0xff00);
+            }
+
+            /* Dev1 LSB. */
+            mrr_req = ((mrr_req & ~0xFF0000) | (18 << 16));
+            reg::Write(s_emc_mapping + EMC_MRR, mrr_req);
+
+            WaitForUpdate(EMC_EMC_STATUS, 0x100000, true, fbio_cfg7);
+
+            mrr_data = ((reg::Read(s_emc_mapping + EMC_MRR) & 0xFFFF) << 0);
+
+            temp0_0 |= (mrr_data & 0xff);
+            temp0_1 |= ((mrr_data & 0xff00) >> 8);
+
+            if (dual_channel) {
+                mrr_data = ((reg::Read(s_emc1_mapping + EMC_MRR) & 0xFFFF) << 0);
+                temp1_0 |= (mrr_data & 0xff);
+                temp1_1 |= ((mrr_data & 0xff00) >> 8);
+            }
+        }
+
+        cval = ((1000000 * ActualOscClocks(src_timing.run_clocks)) / (src_timing_rate_mhz * 2 * temp0_0));
+
+        if (dvfs_pt1 || training_pt1)
+            __INCREMENT_PTFV(c0d1u0, cval);
+        else if (dvfs_update)
+            __AVERAGE_PTFV(c0d1u0);
+        else if (training_update)
+            __AVERAGE_WRITE_PTFV(c0d1u0);
+        else if (periodic_training_update)
+            __WEIGHTED_UPDATE_PTFV(c0d1u0, cval);
+
+        if (dvfs_update || training_update || periodic_training_update) {
+            tdel = dst_timing.current_dram_clktree_c0d1u0 - __MOVAVG_AC(dst_timing, c0d1u0);
+            tmdel = (tdel < 0) ? -1 * tdel : tdel;
+
+            if (tmdel > adel)
+                adel = tmdel;
+
+            if ((tmdel * 128 * dst_timing_rate_mhz / 1000000) > dst_timing.tree_margin)
+                dst_timing.current_dram_clktree_c0d1u0 = __MOVAVG_AC(dst_timing, c0d1u0);
+        }
+
+        cval = ((1000000 * ActualOscClocks(src_timing.run_clocks)) / (src_timing_rate_mhz * 2 * temp0_1));
+
+        if (dvfs_pt1 || training_pt1)
+            __INCREMENT_PTFV(c0d1u1, cval);
+        else if (dvfs_update)
+            __AVERAGE_PTFV(c0d1u1);
+        else if (training_update)
+            __AVERAGE_WRITE_PTFV(c0d1u1);
+        else if (periodic_training_update)
+            __WEIGHTED_UPDATE_PTFV(c0d1u1, cval);
+
+        if (dvfs_update || training_update || periodic_training_update) {
+            tdel = dst_timing.current_dram_clktree_c0d1u1 - __MOVAVG_AC(dst_timing, c0d1u1);
+            tmdel = (tdel < 0) ? -1 * tdel : tdel;
+
+            if (tmdel > adel)
+                adel = tmdel;
+
+            if ((tmdel * 128 * dst_timing_rate_mhz / 1000000) > dst_timing.tree_margin)
+                dst_timing.current_dram_clktree_c0d1u1 = __MOVAVG_AC(dst_timing, c0d1u1);
+        }
+
+        if (dual_channel) {
+            cval = ((1000000 * ActualOscClocks(src_timing.run_clocks)) / (src_timing_rate_mhz * 2 * temp1_0));
+
+            if (dvfs_pt1 || training_pt1)
+                __INCREMENT_PTFV(c1d1u0, cval);
+            else if (dvfs_update)
+                __AVERAGE_PTFV(c1d1u0);
+            else if (training_update)
+                __AVERAGE_WRITE_PTFV(c1d1u0);
+            else if (periodic_training_update)
+                __WEIGHTED_UPDATE_PTFV(c1d1u0, cval);
+
+            if (dvfs_update || training_update || periodic_training_update) {
+                tdel = dst_timing.current_dram_clktree_c1d1u0 - __MOVAVG_AC(dst_timing, c1d1u0);
+
+                tmdel = (tdel < 0) ? -1 * tdel : tdel;
+
+                if (tmdel > adel)
+                    adel = tmdel;
+
+                if ((tmdel * 128 * dst_timing_rate_mhz / 1000000) > dst_timing.tree_margin)
+                    dst_timing.current_dram_clktree_c1d1u0 = __MOVAVG_AC(dst_timing, c1d1u0);
+            }
+
+            cval = ((1000000 * ActualOscClocks(src_timing.run_clocks)) / (src_timing_rate_mhz * 2 * temp1_1));
+
+            if (dvfs_pt1 || training_pt1)
+                __INCREMENT_PTFV(c1d1u1, cval);
+            else if (dvfs_update)
+                __AVERAGE_PTFV(c1d1u1);
+            else if (training_update)
+                __AVERAGE_WRITE_PTFV(c1d1u1);
+            else if (periodic_training_update)
+                __WEIGHTED_UPDATE_PTFV(c1d1u1, cval);
+
+            if (dvfs_update || training_update || periodic_training_update) {
+                tdel = dst_timing.current_dram_clktree_c1d1u1 - __MOVAVG_AC(dst_timing, c1d1u1);
+                tmdel = (tdel < 0) ? -1 * tdel : tdel;
+
+                if (tmdel > adel)
+                    adel = tmdel;
+
+                if ((tmdel * 128 * dst_timing_rate_mhz / 1000000) > dst_timing.tree_margin)
+                    dst_timing.current_dram_clktree_c1d1u1 = __MOVAVG_AC(dst_timing, c1d1u1);
+            }
+        }
+
+        if (training_update) {
+            dst_timing.trained_dram_clktree_c0d0u0 = dst_timing.current_dram_clktree_c0d0u0;
+            dst_timing.trained_dram_clktree_c0d0u1 = dst_timing.current_dram_clktree_c0d0u1;
+            dst_timing.trained_dram_clktree_c0d1u0 = dst_timing.current_dram_clktree_c0d1u0;
+            dst_timing.trained_dram_clktree_c0d1u1 = dst_timing.current_dram_clktree_c0d1u1;
+            dst_timing.trained_dram_clktree_c1d0u0 = dst_timing.current_dram_clktree_c1d0u0;
+            dst_timing.trained_dram_clktree_c1d0u1 = dst_timing.current_dram_clktree_c1d0u1;
+            dst_timing.trained_dram_clktree_c1d1u0 = dst_timing.current_dram_clktree_c1d1u0;
+            dst_timing.trained_dram_clktree_c1d1u1 = dst_timing.current_dram_clktree_c1d1u1;
+        }
+
+        return adel;
+
+    }
+
+    uint32_t EristaMtcOps::ApplyPeriodicCompensationTrimmer(Table &dst_timing, uint32_t offset) {
+        #define TRIM_REG(chan, rank, reg, byte)                 \
+            ((EMC_PMACRO_OB_DDLL_LONG_DQ_RANK ## rank ## _ ## reg ##    \
+              _OB_DDLL_LONG_DQ_RANK ## rank ## _BYTE ## byte ## _MASK & \
+              dst_timing.trim_regs.emc_pmacro_ob_ddll_long_dq_rank ## rank ## _ ## reg ) >>    \
+             EMC_PMACRO_OB_DDLL_LONG_DQ_RANK ## rank ## _ ## reg ##     \
+             _OB_DDLL_LONG_DQ_RANK ## rank ## _BYTE ## byte ## _SHIFT)  \
+            +                               \
+            (((EMC_DATA_BRLSHFT_ ## rank ## _RANK ## rank ## _BYTE ##   \
+               byte ## _DATA_BRLSHFT_MASK &                 \
+               dst_timing.trim_perch_regs.emc ## chan ## _data_brlshft_ ## rank ) >> \
+              EMC_DATA_BRLSHFT_ ## rank ## _RANK ## rank ## _BYTE ##    \
+              byte ## _DATA_BRLSHFT_SHIFT) * 64)
+
+        #define CALC_TEMP(rank, reg, byte1, byte2, n)               \
+            ((adj[n] << EMC_PMACRO_OB_DDLL_LONG_DQ_RANK ## rank ## _ ## \
+              reg ## _OB_DDLL_LONG_DQ_RANK ## rank ## _BYTE ## byte1 ## _SHIFT) & \
+             EMC_PMACRO_OB_DDLL_LONG_DQ_RANK ## rank ## _ ## reg ##     \
+             _OB_DDLL_LONG_DQ_RANK ## rank ## _BYTE ## byte1 ## _MASK)  \
+            |                               \
+            ((adj[n + 1] << EMC_PMACRO_OB_DDLL_LONG_DQ_RANK ## rank ## _ ## \
+              reg ## _OB_DDLL_LONG_DQ_RANK ## rank ## _BYTE ## byte2 ## _SHIFT) & \
+             EMC_PMACRO_OB_DDLL_LONG_DQ_RANK ## rank ## _ ## reg ##     \
+             _OB_DDLL_LONG_DQ_RANK ## rank ## _BYTE ## byte2 ## _MASK)  \
+
+
+        uint32_t temp = 0;
+        uint32_t dst_rate_mhz = dst_timing.rate_khz / 1000;
+        int tree_delta[4] = {0};
+        u32 tree_delta_taps[4] = {0};
+        int adj[] = {
+            static_cast<int>(TRIM_REG(0, 0, 0, 0)),
+            static_cast<int>(TRIM_REG(0, 0, 0, 1)),
+            static_cast<int>(TRIM_REG(0, 0, 1, 2)),
+            static_cast<int>(TRIM_REG(0, 0, 1, 3)),
+
+            static_cast<int>(TRIM_REG(1, 0, 2, 4)),
+            static_cast<int>(TRIM_REG(1, 0, 2, 5)),
+            static_cast<int>(TRIM_REG(1, 0, 3, 6)),
+            static_cast<int>(TRIM_REG(1, 0, 3, 7)),
+
+            static_cast<int>(TRIM_REG(0, 1, 0, 0)),
+            static_cast<int>(TRIM_REG(0, 1, 0, 1)),
+            static_cast<int>(TRIM_REG(0, 1, 1, 2)),
+            static_cast<int>(TRIM_REG(0, 1, 1, 3)),
+
+            static_cast<int>(TRIM_REG(1, 1, 2, 4)),
+            static_cast<int>(TRIM_REG(1, 1, 2, 5)),
+            static_cast<int>(TRIM_REG(1, 1, 3, 6)),
+            static_cast<int>(TRIM_REG(1, 1, 3, 7))
+        };
+
+        switch (offset) {
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_0:
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_1:
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_2:
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_3:
+            case EMC_DATA_BRLSHFT_0:
+                tree_delta[0] = 128 * (dst_timing.current_dram_clktree_c0d0u0 - dst_timing.trained_dram_clktree_c0d0u0);
+                tree_delta[1] = 128 * (dst_timing.current_dram_clktree_c0d0u1 - dst_timing.trained_dram_clktree_c0d0u1);
+                tree_delta[2] = 128 * (dst_timing.current_dram_clktree_c1d0u0 - dst_timing.trained_dram_clktree_c1d0u0);
+                tree_delta[3] = 128 * (dst_timing.current_dram_clktree_c1d0u1 - dst_timing.trained_dram_clktree_c1d0u1);
+                tree_delta_taps[0] = (tree_delta[0] * static_cast<int>(dst_rate_mhz)) / 1000000;
+                tree_delta_taps[1] = (tree_delta[1] * static_cast<int>(dst_rate_mhz)) / 1000000;
+                tree_delta_taps[2] = (tree_delta[2] * static_cast<int>(dst_rate_mhz)) / 1000000;
+                tree_delta_taps[3] = (tree_delta[3] * static_cast<int>(dst_rate_mhz)) / 1000000;
+
+                for (int i = 0; i < 4; i++) {
+                    if ((tree_delta_taps[i] > dst_timing.tree_margin) || (tree_delta_taps[i] < (-1 * dst_timing.tree_margin))) {
+                        adj[i * 2] = adj[i * 2] + tree_delta_taps[i];
+                        adj[i * 2 + 1] = adj[i * 2 + 1] + tree_delta_taps[i];
+                    }
+                }
+
+                if (offset == EMC_DATA_BRLSHFT_0) {
+                    for (int i = 0; i < 8; i++) {
+                        adj[i] = adj[i] / 64;
+                    }
+                } else {
+                    for (int i = 0; i < 8; i++) {
+                        adj[i] = adj[i] % 64;
+                    }
+                }
+                break;
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_0:
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_1:
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_2:
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_3:
+            case EMC_DATA_BRLSHFT_1:
+                tree_delta[0] = 128 * (dst_timing.current_dram_clktree_c0d1u0 - dst_timing.trained_dram_clktree_c0d1u0);
+                tree_delta[1] = 128 * (dst_timing.current_dram_clktree_c0d1u1 - dst_timing.trained_dram_clktree_c0d1u1);
+                tree_delta[2] = 128 * (dst_timing.current_dram_clktree_c1d1u0 - dst_timing.trained_dram_clktree_c1d1u0);
+                tree_delta[3] = 128 * (dst_timing.current_dram_clktree_c1d1u1 - dst_timing.trained_dram_clktree_c1d1u1);
+                tree_delta_taps[0] = (tree_delta[0] * static_cast<int>(dst_rate_mhz)) / 1000000;
+                tree_delta_taps[1] = (tree_delta[1] * static_cast<int>(dst_rate_mhz)) / 1000000;
+                tree_delta_taps[2] = (tree_delta[2] * static_cast<int>(dst_rate_mhz)) / 1000000;
+                tree_delta_taps[3] = (tree_delta[3] * static_cast<int>(dst_rate_mhz)) / 1000000;
+
+                for (int i = 0; i < 4; i++) {
+                    if ((tree_delta_taps[i] > dst_timing.tree_margin) || (tree_delta_taps[i] < (-1 * dst_timing.tree_margin))) {
+                        adj[8 + i * 2] = adj[8 + i * 2] + tree_delta_taps[i];
+                        adj[8 + i * 2 + 1] = adj[8 + i * 2 + 1] + tree_delta_taps[i];
+                    }
+                }
+
+                if (offset == EMC_DATA_BRLSHFT_1) {
+                    for (int i = 0; i < 8; i++) {
+                        adj[i + 8] = adj[i + 8] / 64;
+                    }
+                } else {
+                    for (int i = 0; i < 8; i++) {
+                        adj[i + 8] = adj[i + 8] % 64;
+                    }
+                }
+                break;
+        }
+
+        switch (offset) {
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_0:
+                temp = CALC_TEMP(0, 0, 0, 1, 0);
+                break;
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_1:
+                temp = CALC_TEMP(0, 1, 2, 3, 2);
+                break;
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_2:
+                temp = CALC_TEMP(0, 2, 4, 5, 4);
+                break;
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_3:
+                temp = CALC_TEMP(0, 3, 6, 7, 6);
+                break;
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_0:
+                temp = CALC_TEMP(1, 0, 0, 1, 8);
+                break;
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_1:
+                temp = CALC_TEMP(1, 1, 2, 3, 10);
+                break;
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_2:
+                temp = CALC_TEMP(1, 2, 4, 5, 12);
+                break;
+            case EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_3:
+                temp = CALC_TEMP(1, 3, 6, 7, 14);
+                break;
+            case EMC_DATA_BRLSHFT_0:
+                temp = ((adj[0] <<
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE0_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE0_DATA_BRLSHFT_MASK) |
+                       ((adj[1] <<
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE1_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE1_DATA_BRLSHFT_MASK) |
+                       ((adj[2] <<
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE2_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE2_DATA_BRLSHFT_MASK) |
+                       ((adj[3] <<
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE3_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE3_DATA_BRLSHFT_MASK) |
+                       ((adj[4] <<
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE4_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE4_DATA_BRLSHFT_MASK) |
+                       ((adj[5] <<
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE5_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE5_DATA_BRLSHFT_MASK) |
+                       ((adj[6] <<
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE6_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE6_DATA_BRLSHFT_MASK) |
+                       ((adj[7] <<
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE7_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_0_RANK0_BYTE7_DATA_BRLSHFT_MASK);
+                break;
+            case EMC_DATA_BRLSHFT_1:
+                temp = ((adj[8] <<
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE0_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE0_DATA_BRLSHFT_MASK) |
+                       ((adj[9] <<
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE1_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE1_DATA_BRLSHFT_MASK) |
+                       ((adj[10] <<
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE2_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE2_DATA_BRLSHFT_MASK) |
+                       ((adj[11] <<
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE3_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE3_DATA_BRLSHFT_MASK) |
+                       ((adj[12] <<
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE4_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE4_DATA_BRLSHFT_MASK) |
+                       ((adj[13] <<
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE5_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE5_DATA_BRLSHFT_MASK) |
+                       ((adj[14] <<
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE6_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE6_DATA_BRLSHFT_MASK) |
+                       ((adj[15] <<
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE7_DATA_BRLSHFT_SHIFT) &
+                     EMC_DATA_BRLSHFT_1_RANK1_BYTE7_DATA_BRLSHFT_MASK);
+                break;
+            default:
+                break;
+        }
+
+        #undef TRIM_REG
+        #undef CALC_TEMP
+
+        return temp;
+    }
+
+    u32 EristaMtcOps::PeriodicCompensationHandler(int type, u32 dram_dev_num, u32 fbio_cfg7, Table &src_timing, Table &dst_timing) {
+        #define __COPY_EMA(nt, lt, dev)                     \
+            ({ __MOVAVG(nt, dev) = __MOVAVG(lt, dev) *          \
+               (nt).ptfv_dvfs_samples; })
+
+        uint32_t adel = 0;
+        uint32_t samples = dst_timing.ptfv_dvfs_samples;
+        uint32_t samples_write = dst_timing.ptfv_write_samples;
+        uint32_t delay = 2 + (1000 * ActualOscClocks(src_timing.run_clocks) / src_timing.rate_khz);
+
+        if (!dst_timing.periodic_training)
+            return 0;
+
+        if (type == DVFS_SEQUENCE) {
+            if (src_timing.periodic_training && (dst_timing.ptfv_config_ctrl & 1)) {
+                /*
+                 * If the previous frequency was using periodic
+                 * calibration then we can reuse the previous
+                 * frequencies EMA data.
+                 */
+                __COPY_EMA(dst_timing, src_timing, c0d0u0);
+                __COPY_EMA(dst_timing, src_timing, c0d0u1);
+                __COPY_EMA(dst_timing, src_timing, c1d0u0);
+                __COPY_EMA(dst_timing, src_timing, c1d0u1);
+                __COPY_EMA(dst_timing, src_timing, c0d1u0);
+                __COPY_EMA(dst_timing, src_timing, c0d1u1);
+                __COPY_EMA(dst_timing, src_timing, c1d1u0);
+                __COPY_EMA(dst_timing, src_timing, c1d1u1);
+            } else {
+                /* Reset the EMA.*/
+                __MOVAVG(dst_timing, c0d0u0) = 0;
+                __MOVAVG(dst_timing, c0d0u1) = 0;
+                __MOVAVG(dst_timing, c1d0u0) = 0;
+                __MOVAVG(dst_timing, c1d0u1) = 0;
+                __MOVAVG(dst_timing, c0d1u0) = 0;
+                __MOVAVG(dst_timing, c0d1u1) = 0;
+                __MOVAVG(dst_timing, c1d1u0) = 0;
+                __MOVAVG(dst_timing, c1d1u1) = 0;
+
+                for (uint32_t i = 0; i < samples; i++) {
+                    StartPeriodicCompensation();
+                    SleepUs(delay);
+
+                    /* Generate next sample of data. */
+                    adel = UpdateClockTreeDelay(src_timing, dst_timing, dram_dev_num, fbio_cfg7, DVFS_PT1);
+                }
+            }
+
+            adel = UpdateClockTreeDelay(src_timing, dst_timing, dram_dev_num, fbio_cfg7, DVFS_UPDATE);
+        } else if (type == WRITE_TRAINING_SEQUENCE) {
+            /* Reset the EMA.*/
+            __MOVAVG(dst_timing, c0d0u0) = 0;
+            __MOVAVG(dst_timing, c0d0u1) = 0;
+            __MOVAVG(dst_timing, c1d0u0) = 0;
+            __MOVAVG(dst_timing, c1d0u1) = 0;
+            __MOVAVG(dst_timing, c0d1u0) = 0;
+            __MOVAVG(dst_timing, c0d1u1) = 0;
+            __MOVAVG(dst_timing, c1d1u0) = 0;
+            __MOVAVG(dst_timing, c1d1u1) = 0;
+
+            for (uint32_t i = 0; i < samples_write; i++) {
+                StartPeriodicCompensation();
+                SleepUs(delay);
+
+                /* Generate next sample of data. */
+                UpdateClockTreeDelay(src_timing, dst_timing, dram_dev_num, fbio_cfg7, TRAINING_PT1);
+            }
+
+            adel = UpdateClockTreeDelay(src_timing, dst_timing, dram_dev_num, fbio_cfg7, TRAINING_UPDATE);
+        } else if (type == PERIODIC_TRAINING_SEQUENCE) {
+            StartPeriodicCompensation();
+            SleepUs(delay);
+
+            adel = UpdateClockTreeDelay(src_timing, dst_timing, dram_dev_num, fbio_cfg7, PERIODIC_TRAINING_UPDATE);
+        }
+
+        return adel;
+    }
+
+    uint32_t EristaMtcOps::DvfsPowerRampDown(bool flip_backward, Table &src_timing, Table &dst_timing, uint32_t clk) {
+        uint32_t ramp_down_wait = 0;
+        uint32_t seq_wait = 0;
+        uint32_t pmacro_cmd_pad = 0;
+        uint32_t pmacro_dq_pad = 0;
+        uint32_t pmacro_cfg5 = 0;
+        uint32_t pmacro_rfu1 = 0;
+        uint32_t pmacro_common_tx = 0;
+
+        if (flip_backward) {
+            pmacro_cmd_pad = dst_timing.burst_regs.emc_pmacro_cmd_pad_tx_ctrl;
+            pmacro_dq_pad = dst_timing.burst_regs.emc_pmacro_data_pad_tx_ctrl;
+            pmacro_rfu1 = dst_timing.burst_regs.emc_pmacro_brick_ctrl_rfu1;
+            pmacro_cfg5 = dst_timing.burst_regs.emc_fbio_cfg5;
+            pmacro_common_tx = dst_timing.burst_regs.emc_pmacro_common_pad_tx_ctrl;
+        } else {
+            pmacro_cmd_pad = src_timing.burst_regs.emc_pmacro_cmd_pad_tx_ctrl;
+            pmacro_dq_pad = ((dst_timing.burst_regs.emc_pmacro_data_pad_tx_ctrl & 0x101) | src_timing.burst_regs.emc_pmacro_data_pad_tx_ctrl);
+            pmacro_rfu1 = src_timing.burst_regs.emc_pmacro_brick_ctrl_rfu1;
+            pmacro_cfg5 = src_timing.burst_regs.emc_fbio_cfg5;
+            pmacro_common_tx = src_timing.burst_regs.emc_pmacro_common_pad_tx_ctrl;
+        }
+
+        pmacro_cmd_pad |= (1 << 26);
+
+        CcfifoWrite(EMC_PMACRO_CMD_PAD_TX_CTRL, pmacro_cmd_pad, 0);
+        CcfifoWrite(EMC_FBIO_CFG5, pmacro_cfg5 | (1 << 8), 12);
+
+        ramp_down_wait = clk * 12;
+        seq_wait = (100000 / clk) + 1;
+
+        if (clk < (1000000 / 1000)) {
+            if (clk < (1000000 / 2400)) {
+                pmacro_cmd_pad &= ~((1 << 1) | (1 << 24));
+                pmacro_cmd_pad |= (1 << 9) | (1 << 16);
+
+                CcfifoWrite(EMC_PMACRO_CMD_PAD_TX_CTRL, pmacro_cmd_pad, seq_wait);
+                ramp_down_wait += 100000;
+
+                pmacro_dq_pad &= ~((1 << 1) | (1 << 24));
+                pmacro_dq_pad |= (1 << 9) | (1 << 16);
+
+                CcfifoWrite(EMC_PMACRO_DATA_PAD_TX_CTRL, pmacro_dq_pad, 0);
+                CcfifoWrite(EMC_PMACRO_BRICK_CTRL_RFU1, pmacro_rfu1 & ~0x01120112, 0);
+            } else {
+                CcfifoWrite(EMC_PMACRO_BRICK_CTRL_RFU1, pmacro_rfu1 & ~0x01120112, seq_wait);
+                ramp_down_wait += 100000;
+            }
+
+            CcfifoWrite(EMC_PMACRO_BRICK_CTRL_RFU1, pmacro_rfu1 & ~0x01bf01bf, seq_wait);
+            ramp_down_wait += 100000;
+
+            if (clk < (1000000 / 2400)) {
+                pmacro_cmd_pad &= ~((1 << 1) | (1 << 24) | (1 << 9) | (1 << 16));
+
+                CcfifoWrite(EMC_PMACRO_CMD_PAD_TX_CTRL, pmacro_cmd_pad, seq_wait);
+                ramp_down_wait += 100000;
+
+                pmacro_dq_pad &= ~((1 << 1) | (1 << 24) | (1 << 9) | (1 << 16));
+
+                CcfifoWrite(EMC_PMACRO_DATA_PAD_TX_CTRL, pmacro_dq_pad, 0);
+                CcfifoWrite(EMC_PMACRO_BRICK_CTRL_RFU1, pmacro_rfu1 & ~0x07ff07ff, 0);
+            } else {
+                CcfifoWrite(EMC_PMACRO_BRICK_CTRL_RFU1, pmacro_rfu1 & ~0x07ff07ff, seq_wait);
+                ramp_down_wait += 100000;
+            }
+        } else {
+            CcfifoWrite(EMC_PMACRO_BRICK_CTRL_RFU1, pmacro_rfu1 & ~0x07ff07ff, seq_wait + 19);
+            ramp_down_wait += (100000 + (20 * clk));
+        }
+
+        if (clk < (1000000 / 600)) {
+            ramp_down_wait += 100000;
+            CcfifoWrite(EMC_PMACRO_COMMON_PAD_TX_CTRL, pmacro_common_tx & ~0x5, seq_wait);
+            ramp_down_wait += 100000;
+            CcfifoWrite(EMC_PMACRO_COMMON_PAD_TX_CTRL, pmacro_common_tx & ~0xf, seq_wait);
+            ramp_down_wait += 100000;
+            CcfifoWrite(0, 0, seq_wait);
+            ramp_down_wait += 100000;
+        } else {
+            CcfifoWrite(EMC_PMACRO_COMMON_PAD_TX_CTRL, pmacro_common_tx & ~0xf, seq_wait);
+        }
+
+        return ramp_down_wait;
+    }
+
+    uint32_t EristaMtcOps::DvfsPowerRampUp(bool flip_backward, Table &src_timing, Table &dst_timing, uint32_t training, uint32_t clk) {
+        uint32_t ramp_up_wait = 0;
+        uint32_t pmacro_cmd_pad = 0;
+        uint32_t pmacro_dq_pad = 0;
+        uint32_t pmacro_cfg5 = 0;
+        uint32_t pmacro_rfu1 = 0;
+        uint32_t pmacro_common_tx = 0;
+
+        if (flip_backward) {
+            pmacro_cmd_pad = src_timing.burst_regs.emc_pmacro_cmd_pad_tx_ctrl;
+            pmacro_dq_pad = src_timing.burst_regs.emc_pmacro_data_pad_tx_ctrl;
+            pmacro_rfu1 = src_timing.burst_regs.emc_pmacro_brick_ctrl_rfu1;
+            pmacro_cfg5 = src_timing.burst_regs.emc_fbio_cfg5;
+            pmacro_common_tx = src_timing.burst_regs.emc_pmacro_common_pad_tx_ctrl;
+        } else if (training & 3) {
+            pmacro_cmd_pad = dst_timing.shadow_regs_ca_train.emc_pmacro_cmd_pad_tx_ctrl;
+            pmacro_dq_pad = dst_timing.shadow_regs_ca_train.emc_pmacro_data_pad_tx_ctrl;
+            pmacro_rfu1 = dst_timing.shadow_regs_ca_train.emc_pmacro_brick_ctrl_rfu1;
+            pmacro_cfg5 = dst_timing.shadow_regs_ca_train.emc_fbio_cfg5;
+            pmacro_common_tx = dst_timing.shadow_regs_ca_train.emc_pmacro_common_pad_tx_ctrl;
+        } else if (training & 0xC) {
+            pmacro_cmd_pad = dst_timing.shadow_regs_quse_train.emc_pmacro_cmd_pad_tx_ctrl;
+            pmacro_dq_pad = dst_timing.shadow_regs_quse_train.emc_pmacro_data_pad_tx_ctrl;
+            pmacro_rfu1 = dst_timing.shadow_regs_quse_train.emc_pmacro_brick_ctrl_rfu1;
+            pmacro_cfg5 = dst_timing.shadow_regs_quse_train.emc_fbio_cfg5;
+            pmacro_common_tx = dst_timing.shadow_regs_quse_train.emc_pmacro_common_pad_tx_ctrl;
+        } else if (training & 0xF0) {
+            pmacro_cmd_pad = dst_timing.shadow_regs_rdwr_train.emc_pmacro_cmd_pad_tx_ctrl;
+            pmacro_dq_pad = dst_timing.shadow_regs_rdwr_train.emc_pmacro_data_pad_tx_ctrl;
+            pmacro_rfu1 = dst_timing.shadow_regs_rdwr_train.emc_pmacro_brick_ctrl_rfu1;
+            pmacro_cfg5 = dst_timing.shadow_regs_rdwr_train.emc_fbio_cfg5;
+            pmacro_common_tx = dst_timing.shadow_regs_rdwr_train.emc_pmacro_common_pad_tx_ctrl;
+        } else {
+            pmacro_cmd_pad = dst_timing.burst_regs.emc_pmacro_cmd_pad_tx_ctrl;
+            pmacro_dq_pad = dst_timing.burst_regs.emc_pmacro_data_pad_tx_ctrl;
+            pmacro_rfu1 = dst_timing.burst_regs.emc_pmacro_brick_ctrl_rfu1;
+            pmacro_cfg5 = dst_timing.burst_regs.emc_fbio_cfg5;
+            pmacro_common_tx = dst_timing.burst_regs.emc_pmacro_common_pad_tx_ctrl;
+        }
+
+        pmacro_cmd_pad |= (1 << 26);
+
+        if (clk < 1000000 / 600) {
+            CcfifoWrite(EMC_PMACRO_COMMON_PAD_TX_CTRL, pmacro_common_tx & 0xa, 0);
+            CcfifoWrite(EMC_PMACRO_COMMON_PAD_TX_CTRL, pmacro_common_tx & 0xf, (100000 / clk) + 1);
+            ramp_up_wait += 100000;
+        } else {
+            CcfifoWrite(EMC_PMACRO_COMMON_PAD_TX_CTRL, pmacro_common_tx | 0x8, 0);
+        }
+
+        if (clk < 1000000 / 1000) {
+            if (clk < 1000000 / 2400) {
+                pmacro_cmd_pad |= ((1 << 9) | (1 << 16));
+                pmacro_cmd_pad &= ~((1 << 1) | (1 << 24));
+
+                CcfifoWrite(EMC_PMACRO_CMD_PAD_TX_CTRL, pmacro_cmd_pad, (100000 / clk) + 1);
+                ramp_up_wait += 100000;
+
+                pmacro_dq_pad |= ((1 << 9) | (1 << 16));
+                pmacro_dq_pad &= ~((1 << 1) | (1 << 24));
+
+                CcfifoWrite(EMC_PMACRO_DATA_PAD_TX_CTRL, pmacro_dq_pad, 0);
+                CcfifoWrite(EMC_PMACRO_BRICK_CTRL_RFU1, pmacro_rfu1 & 0xfe40fe40, 0);
+            } else {
+                CcfifoWrite(EMC_PMACRO_BRICK_CTRL_RFU1, pmacro_rfu1 & 0xfe40fe40, (100000 / clk) + 1);
+                ramp_up_wait += 100000;
+            }
+
+            CcfifoWrite(EMC_PMACRO_BRICK_CTRL_RFU1, pmacro_rfu1 & 0xfeedfeed, (100000 / clk) + 1);
+            ramp_up_wait += 100000;
+
+            if (clk < 1000000 / 2400) {
+                pmacro_cmd_pad |= ((1 << 9) | (1 << 16) | (1 << 1) | (1 << 24));
+
+                CcfifoWrite(EMC_PMACRO_CMD_PAD_TX_CTRL, pmacro_cmd_pad, (100000 / clk) + 1);
+                ramp_up_wait += 100000;
+
+                pmacro_dq_pad |= ((1 << 9) | (1 << 16) | (1 << 1) | (1 << 24));
+
+                CcfifoWrite(EMC_PMACRO_DATA_PAD_TX_CTRL, pmacro_dq_pad, 0);
+                CcfifoWrite(EMC_PMACRO_BRICK_CTRL_RFU1, pmacro_rfu1, 0);
+            } else {
+                CcfifoWrite(EMC_PMACRO_BRICK_CTRL_RFU1, pmacro_rfu1, (100000 / clk) + 1);
+                ramp_up_wait += 100000;
+            }
+
+            CcfifoWrite(EMC_FBIO_CFG5, pmacro_cfg5 & ~(1 << 8), (100000 / clk) + 10);
+            ramp_up_wait += (100000 + (10 * clk));
+        } else if (clk < 1000000 / 600) {
+            CcfifoWrite(EMC_PMACRO_BRICK_CTRL_RFU1, pmacro_rfu1 | 0x06000600, (100000 / clk) + 1);
+            CcfifoWrite(EMC_FBIO_CFG5, pmacro_cfg5 & ~(1 << 8), (100000 / clk) + 10);
+            ramp_up_wait += (100000 + 10 * clk);
+        } else {
+            CcfifoWrite(EMC_PMACRO_BRICK_CTRL_RFU1, pmacro_rfu1 | 0x00000600, 0);
+            CcfifoWrite(EMC_FBIO_CFG5, pmacro_cfg5 & ~(1 << 8), 12);
+            ramp_up_wait += (12 * clk);
+        }
+
+        pmacro_cmd_pad &= ~(1 << 26);
+        CcfifoWrite(EMC_PMACRO_CMD_PAD_TX_CTRL, pmacro_cmd_pad, 5);
+
+        return ramp_up_wait;
+    }
+
+    void EristaMtcOps::ChangeFrequency(Table &src_timing, Table &dst_timing, u32 training, u32 next_clk_src) {
+        /* Extract training values. */
+        const bool train_ca           = (training & CA_TRAINING);
+        const bool train_ca_vref      = (training & CA_VREF_TRAINING);
+        const bool train_quse         = (training & QUSE_TRAINING);
+        const bool train_quse_vref    = (training & QUSE_VREF_TRAINING);
+        const bool train_wr           = (training & WRITE_TRAINING);
+        const bool train_wr_vref      = (training & WRITE_VREF_TRAINING);
+        const bool train_rd           = (training & READ_TRAINING);
+        const bool train_rd_vref      = (training & READ_VREF_TRAINING);
+        const bool train_second_rank  = (training & TRAIN_SECOND_RANK);
+        const bool train_bit_level    = (training & BIT_LEVEL_TRAINING);
+
+        /* Check if we should do training. */
+        const bool training_enabled = (training & (CA_TRAINING | CA_VREF_TRAINING | QUSE_TRAINING | WRITE_TRAINING | WRITE_VREF_TRAINING | READ_TRAINING | READ_VREF_TRAINING));
+
+        /* Declare variables. */
+        bool skip_zqcal = false;
+        bool compensate_trimmer_applicable = false;
+        uint32_t zqcal_before_cc_cutoff = 2400; /* In picoseconds */
+        int zq_latch_dvfs_wait_time;
+
+        uint32_t mr13_catr_enable;
+        uint32_t mr13_flip_fspwr;
+        uint32_t mr13_flip_fspop;
+
+        int next_push, next_dq_e_ivref, next_dqs_e_ivref;
+
+        uint32_t zq_wait_long;
+        uint32_t zq_wait_short;
+
+        uint32_t tRTM;
+        uint32_t RP_war;
+        uint32_t R2P_war;
+        uint32_t TRPab_war;
+        int nRTP;
+        uint32_t deltaTWATM;
+        uint32_t W2P_war;
+        uint32_t tRPST;
+
+        uint32_t mrw_req;
+        uint32_t adel = 0;
+        uint32_t dst_rate_mhz = dst_timing.rate_khz / 1000;
+
+        /* Set some common values needed. */
+        const int dram_type    = reg::GetValue(s_emc_mapping + EMC_FBIO_CFG5, EMC_REG_BITS_MASK(FBIO_CFG5_DRAM_TYPE));
+        const int dram_dev_num = (ReadMcRegister(MC_EMEM_ADR_CFG) & 1) + 1;
+        const bool shared_zq_resistor = ((src_timing.burst_regs.emc_zcal_wait_cnt >> 31) & 1);
+        const u32 fbio_cfg7 = src_timing.burst_regs.emc_fbio_cfg7;
+        const bool is_lpddr3 = (dram_type == DRAM_TYPE_LPDDR2) && ((dst_timing.burst_regs.emc_fbio_cfg5 >> 25) & 1);
+        bool opt_zcal_en_cc = ((dst_timing.burst_regs.emc_zcal_interval && !src_timing.burst_regs.emc_zcal_interval) || (dram_type == DRAM_TYPE_LPDDR4));
+        bool opt_war_200024907 = (dram_type == DRAM_TYPE_LPDDR4);
+        bool opt_do_sw_qrst = false;
+        bool opt_cc_short_zcal = true;
+        bool opt_short_zcal = true;
+        bool save_restore_clkstop_pd = true;
+        uint32_t opt_dll_mode = (dram_type == DRAM_TYPE_DDR4) ? GetDllState(dst_timing) : static_cast<u32>(DLL_OFF);
+        uint32_t opt_dvfs_mode = MAN_SR;
+        uint32_t emc_auto_cal_config = reg::Read(s_emc_mapping + EMC_AUTO_CAL_CONFIG);
+
+        /* In picoseconds. */
+        uint32_t source_clock_period = 1000000000 / src_timing.rate_khz;
+        uint32_t destination_clock_period = 1000000000 / dst_timing.rate_khz;
+
+        uint32_t tFC_lpddr4 = 1000 * dst_timing.dram_timings.t_fc_lpddr4;
+        uint32_t tZQCAL_lpddr4 = 1000000;
+        int tZQCAL_lpddr4_fc_adj = (source_clock_period > zqcal_before_cc_cutoff) ? tZQCAL_lpddr4 / destination_clock_period : (tZQCAL_lpddr4 - tFC_lpddr4) / destination_clock_period;
+
+        s_fsp_for_next_freq = !s_fsp_for_next_freq;
+
+        uint32_t emc_dbg_o = reg::Read(s_emc_mapping + EMC_DBG);
+        uint32_t emc_pin_o = reg::Read(s_emc_mapping + EMC_PIN);
+        uint32_t emc_cfg_pipe_clk_o = reg::Read(s_emc_mapping + EMC_CFG_PIPE_CLK);
+        uint32_t emc_dbg = emc_dbg_o;
+
+        uint32_t emc_cfg = dst_timing.burst_regs.emc_cfg & 0x0FFFFFFF;
+        uint32_t emc_sel_dpd_ctrl = dst_timing.emc_sel_dpd_ctrl & 0xFFFFFEC3;
+
+        /* Step 1.1: Disable DLL. */
+        DllDisable(fbio_cfg7);
+
+        /* Step 1.2: Disable AUTOCAL. */
+        emc_auto_cal_config = dst_timing.emc_auto_cal_config;
+        u32 auto_cal_en = (emc_auto_cal_config & (1 << 29));
+        emc_auto_cal_config &= 0x7FFFF9FF;
+        emc_auto_cal_config |= 0x600;
+        reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG, emc_auto_cal_config);
+
+        /* Step 1.3: Disable other power features. */
+        SetShadowBypass(ACTIVE);
+        reg::Write(s_emc_mapping + EMC_CFG, emc_cfg);
+        reg::Write(s_emc_mapping + EMC_SEL_DPD_CTRL, emc_sel_dpd_ctrl);
+        SetShadowBypass(ASSEMBLY);
+
+        /* Skip this if training_enabled is set. */
+        if (!training_enabled && dst_timing.periodic_training) {
+            /* Wait for DRAM to get out of power down. */
+            if (dram_dev_num == TWO_RANK) {
+                WaitForUpdate(EMC_EMC_STATUS, 0x30, false, fbio_cfg7);
+            } else {
+                WaitForUpdate(EMC_EMC_STATUS, 0x10, false, fbio_cfg7);
+            }
+
+            /* Wait for DRAM to get out of self refresh. */
+            WaitForUpdate(EMC_EMC_STATUS, 0x300, false, fbio_cfg7);
+
+            /* Reset all clock tree values. */
+            dst_timing.current_dram_clktree_c0d0u0 = dst_timing.trained_dram_clktree_c0d0u0;
+            dst_timing.current_dram_clktree_c0d0u1 = dst_timing.trained_dram_clktree_c0d0u1;
+            dst_timing.current_dram_clktree_c0d1u0 = dst_timing.trained_dram_clktree_c0d1u0;
+            dst_timing.current_dram_clktree_c0d1u1 = dst_timing.trained_dram_clktree_c0d1u1;
+            dst_timing.current_dram_clktree_c1d0u0 = dst_timing.trained_dram_clktree_c1d0u0;
+            dst_timing.current_dram_clktree_c1d0u1 = dst_timing.trained_dram_clktree_c1d0u1;
+            dst_timing.current_dram_clktree_c1d1u0 = dst_timing.trained_dram_clktree_c1d1u0;
+            dst_timing.current_dram_clktree_c1d1u1 = dst_timing.trained_dram_clktree_c1d1u1;
+
+            /* Do DVFS_SEQUENCE. */
+            adel = PeriodicCompensationHandler(DVFS_SEQUENCE, dram_dev_num, fbio_cfg7, src_timing, dst_timing);
+
+            /* Check if we should use compensate trimmer. */
+            compensate_trimmer_applicable = dst_timing.periodic_training && ((adel * 128 * dst_rate_mhz) / 1000000) > dst_timing.tree_margin;
+        }
+
+        reg::Write(s_emc_mapping + EMC_INTSTATUS, 0x10);
+        SetShadowBypass(ACTIVE);
+        reg::Write(s_emc_mapping + EMC_CFG, emc_cfg);
+        reg::Write(s_emc_mapping + EMC_SEL_DPD_CTRL, emc_sel_dpd_ctrl);
+        reg::Write(s_emc_mapping + EMC_CFG_PIPE_CLK, emc_cfg_pipe_clk_o | 0x1);
+        reg::Write(s_emc_mapping + EMC_FDPD_CTRL_CMD_NO_RAMP, dst_timing.emc_fdpd_ctrl_cmd_no_ramp & ~0x1);
+
+        uint32_t bg_regulator_mode_change = ((dst_timing.burst_regs.emc_pmacro_bg_bias_ctrl_0 & (1 << 2)) ^ (src_timing.burst_regs.emc_pmacro_bg_bias_ctrl_0 & (1 << 2))) || ((dst_timing.burst_regs.emc_pmacro_bg_bias_ctrl_0 & (1 << 0)) ^ (src_timing.burst_regs.emc_pmacro_bg_bias_ctrl_0 & (1 << 0)));
+
+        uint32_t enable_bg_regulator = (dst_timing.burst_regs.emc_pmacro_bg_bias_ctrl_0 & (1 << 0)) == 0;
+
+        /* Check if we need to change BG the regulator. */
+        if (bg_regulator_mode_change) {
+            if (enable_bg_regulator) {
+                reg::Write(s_emc_mapping + EMC_PMACRO_BG_BIAS_CTRL_0, src_timing.burst_regs.emc_pmacro_bg_bias_ctrl_0 & ~(1 << 0));
+            } else {
+                reg::Write(s_emc_mapping + EMC_PMACRO_BG_BIAS_CTRL_0, src_timing.burst_regs.emc_pmacro_bg_bias_ctrl_0 & ~(1 << 2));
+            }
+        }
+
+        /* Check if we need to turn on VREF generator. */
+        if ((((!(src_timing.burst_regs.emc_pmacro_data_pad_tx_ctrl & (1 << 0)))) &&
+             ((dst_timing.burst_regs.emc_pmacro_data_pad_tx_ctrl & (1 << 0)))) ||
+            ((!(src_timing.burst_regs.emc_pmacro_data_pad_tx_ctrl & (1 << 8))) &&
+             ((dst_timing.burst_regs.emc_pmacro_data_pad_tx_ctrl & (1 << 8)))))
+        {
+            uint32_t pad_tx_ctrl = dst_timing.burst_regs.emc_pmacro_data_pad_tx_ctrl;
+            uint32_t last_pad_tx_ctrl = src_timing.burst_regs.emc_pmacro_data_pad_tx_ctrl;
+
+            next_dqs_e_ivref = pad_tx_ctrl & (1 << 8);
+            next_dq_e_ivref = pad_tx_ctrl & (1 << 0);
+            next_push = (last_pad_tx_ctrl & ~(1 << 0) & ~(1 << 8)) | next_dq_e_ivref | next_dqs_e_ivref;
+            reg::Write(s_emc_mapping + EMC_PMACRO_DATA_PAD_TX_CTRL, next_push);
+            SleepUs(1);
+        } else if (bg_regulator_mode_change) {
+            SleepUs(1);
+        }
+
+        SetShadowBypass(ASSEMBLY);
+
+        /* Step 2:
+         *   Prelock the DLL.
+         */
+        if (dst_timing.burst_regs.emc_cfg_dig_dll & 0x1) {
+            DllPrelock(dst_timing, training_enabled, next_clk_src);
+        } else {
+            ChangeDllSrc(dst_timing, next_clk_src);
+            DllDisable(fbio_cfg7);
+        }
+
+        /* Step 3:
+         *   Prepare autocal for the clock change.
+         */
+        SetShadowBypass(ACTIVE);
+        reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG2, dst_timing.emc_auto_cal_config2);
+        reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG3, dst_timing.emc_auto_cal_config3);
+        reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG4, dst_timing.emc_auto_cal_config4);
+        reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG5, dst_timing.emc_auto_cal_config5);
+        reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG6, dst_timing.emc_auto_cal_config6);
+        reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG7, dst_timing.emc_auto_cal_config7);
+        reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG8, dst_timing.emc_auto_cal_config8);
+        SetShadowBypass(ASSEMBLY);
+
+        emc_auto_cal_config |= (0x1 | auto_cal_en);
+        reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG, emc_auto_cal_config);
+
+        /* Step 4:
+         *   Update EMC_CFG.
+         */
+        if ((source_clock_period > 50000) && (dram_type == DRAM_TYPE_LPDDR4)) {
+            CcfifoWrite(EMC_SELF_REF, 1, 0);
+        } else {
+            reg::Write(s_emc_mapping + EMC_CFG_2, dst_timing.emc_cfg_2);
+        }
+
+        /* Step 5:
+         *   Prepare reference variables for ZQCAL regs.
+         */
+        uint32_t emc_zcal_interval = src_timing.burst_regs.emc_zcal_interval;
+        emc_zcal_interval &= 0xFF000000;
+        uint32_t emc_zcal_wait_cnt_old = src_timing.burst_regs.emc_zcal_wait_cnt;
+        uint32_t emc_zcal_wait_cnt_new = dst_timing.burst_regs.emc_zcal_wait_cnt;
+        emc_zcal_wait_cnt_old &= ~0x7ff;
+        emc_zcal_wait_cnt_new &= ~0x7ff;
+
+        /* TODO: Unused variable. */
+        AMS_UNUSED(emc_zcal_wait_cnt_old);
+
+        if (dram_type == DRAM_TYPE_LPDDR4) {
+            zq_wait_long = std::max<u32>(1, util::DivideUp(1000000, destination_clock_period));
+        } else if (dram_type == DRAM_TYPE_LPDDR2 || is_lpddr3) {
+            zq_wait_long = std::max<u32>(dst_timing.min_mrs_wait, util::DivideUp(360000, destination_clock_period)) + 4;
+        } else if (dram_type == DRAM_TYPE_DDR4) {
+            zq_wait_long = std::max<u32>(256, util::DivideUp(320000, destination_clock_period) + 2);
+        } else {
+            zq_wait_long = 0;
+        }
+
+
+        if (dram_type == DRAM_TYPE_LPDDR2 || is_lpddr3) {
+            zq_wait_short = std::max<u32>(std::max<u32>(dst_timing.min_mrs_wait, 6), util::DivideUp(90000, destination_clock_period)) + 4;
+        } else if (dram_type == DRAM_TYPE_DDR4) {
+            zq_wait_short = std::max<u32>(64, util::DivideUp(80000, destination_clock_period)) + 2;
+        } else {
+            zq_wait_short = 0;
+        }
+
+        /* TODO: Actually use the reference variables. */
+        AMS_UNUSED(zq_wait_long, zq_wait_short);
+
+        /* Step 6:
+         *   Training code.
+         */
+        if ((train_ca || train_ca_vref) && (dram_dev_num == TWO_RANK)) {
+            reg::Write(s_emc_mapping + EMC_PIN, 0x107);
+        }
+
+        /* Step 7:
+         *   Program FSP reference registers and send MRWs to new FSPWR.
+         */
+
+        /* Step 7.1: Bug 200024907 - Patch RP R2P */
+        if (opt_war_200024907) {
+            const float src_period_ns = GetClockPeriodNs(src_timing.rate_khz);
+
+            nRTP = 16;
+            if (src_period_ns >= GetClockPeriodNs(1866000)) /* 535.91 ps */
+                nRTP = 14;
+            if (src_period_ns >= GetClockPeriodNs(1600000)) /* 625.00 ps */
+                nRTP = 12;
+            if (src_period_ns >= GetClockPeriodNs(1333000)) /* 750.19 ps */
+                nRTP = 10;
+            if (src_period_ns >= GetClockPeriodNs(1066000)) /* 938.09 ps */
+                nRTP = 8;
+
+            #define GET_CYCLE_CEIL(ns) static_cast<u32>(std::ceil(static_cast<float>(ns) / src_period_ns))
+
+            deltaTWATM = std::max<u32>(GET_CYCLE_CEIL(7.5), 8);
+
+            tRPST                     = std::ceil(((src_timing.emc_mrw & 0x80) >> 7) + 0.5);
+            constexpr float DqsckMax  = 3.6;
+            constexpr u32 BurstLength = 16;
+
+            tRTM = src_timing.dram_timings.rl + GET_CYCLE_CEIL(DqsckMax) + deltaTWATM + tRPST + nRTP + BurstLength / 2 - 8;
+            #undef GET_CYCLE_CEIL
+
+            if (src_timing.burst_regs.emc_rp < tRTM) {
+                if (tRTM > (src_timing.burst_regs.emc_r2p + src_timing.burst_regs.emc_rp)) {
+                    R2P_war = tRTM - src_timing.burst_regs.emc_rp;
+                    RP_war = src_timing.burst_regs.emc_rp;
+                    TRPab_war = src_timing.burst_regs.emc_trpab;
+                    if (R2P_war > 63) {
+                        RP_war = R2P_war + src_timing.burst_regs.emc_rp - 63;
+                        if (TRPab_war < RP_war)
+                            TRPab_war = RP_war;
+                        R2P_war = 63;
+                    }
+                } else {
+                    R2P_war = src_timing. burst_regs.emc_r2p;
+                    RP_war = src_timing.burst_regs.emc_rp;
+                    TRPab_war = src_timing.burst_regs.emc_trpab;
+                }
+
+                if (RP_war < deltaTWATM) {
+                    W2P_war = src_timing.burst_regs.emc_w2p + deltaTWATM - RP_war;
+                    if (W2P_war > 63) {
+                        RP_war = RP_war + W2P_war - 63;
+                        if (TRPab_war < RP_war)
+                            TRPab_war = RP_war;
+                        W2P_war = 63;
+                    }
+                } else {
+                    W2P_war = src_timing.burst_regs.emc_w2p;
+                }
+
+                if ((src_timing.burst_regs.emc_w2p != W2P_war)
+                    || (src_timing.burst_regs.emc_r2p != R2P_war)
+                    || (src_timing.burst_regs.emc_rp != RP_war)
+                    || (src_timing.burst_regs.emc_trpab != TRPab_war))
+                {
+                    SetShadowBypass(ACTIVE);
+                    reg::Write(s_emc_mapping + EMC_RP, RP_war);
+                    reg::Write(s_emc_mapping + EMC_R2P, R2P_war);
+                    reg::Write(s_emc_mapping + EMC_W2P, W2P_war);
+                    reg::Write(s_emc_mapping + EMC_TRPAB, TRPab_war);
+                    SetShadowBypass(ASSEMBLY);
+                    SleepUs(1);
+                }
+            }
+        }
+
+        if (!s_fsp_for_next_freq) {
+            mr13_flip_fspwr = (dst_timing.emc_mrw3 & 0xffffff3f) | 0x80;
+            mr13_flip_fspop = (dst_timing.emc_mrw3 & 0xffffff3f) | 0x00;
+        } else {
+            mr13_flip_fspwr = (dst_timing.emc_mrw3 & 0xffffff3f) | 0x40;
+            mr13_flip_fspop = (dst_timing.emc_mrw3 & 0xffffff3f) | 0xc0;
+        }
+
+        mr13_catr_enable = (mr13_flip_fspwr & 0xFFFFFFFE) | 0x01;
+
+        if (dram_dev_num == TWO_RANK) {
+            if (train_ca || train_ca_vref) {
+                if (train_second_rank) {
+                    mr13_flip_fspop = (mr13_flip_fspop & 0x3FFFFFFF) | 0x80000000;
+                    mr13_catr_enable = (mr13_catr_enable & 0x3FFFFFFF)| 0x40000000;
+                } else {
+                    mr13_flip_fspop = (mr13_flip_fspop & 0x3FFFFFFF) | 0x40000000;
+                    mr13_catr_enable = (mr13_catr_enable & 0x3FFFFFFF) | 0x80000000;
+                }
+            } else {
+                if (train_second_rank) {
+                    mr13_catr_enable = (mr13_catr_enable & 0x3FFFFFFF) | 0x40000000;
+                } else {
+                    mr13_catr_enable = (mr13_catr_enable & 0x3FFFFFFF) | 0x80000000;
+                }
+            }
+        }
+
+        if (dram_type == DRAM_TYPE_LPDDR4) {
+            reg::Write(s_emc_mapping + EMC_MRW3, mr13_flip_fspwr);
+            reg::Write(s_emc_mapping + EMC_MRW, dst_timing.emc_mrw);
+            reg::Write(s_emc_mapping + EMC_MRW2, dst_timing.emc_mrw2);
+        }
+
+        /* Step 8:
+         *   Program the shadow registers.
+         */
+
+        /* Set burst registers. */
+        for (u32 i = 0; i < dst_timing.num_burst; i++) {
+            uint32_t var = 0;
+            uint32_t wval = 0;
+
+            if (!BurstRegistersOffsets[i]) {
+                continue;
+            }
+
+            var = BurstRegistersOffsets[i];
+
+            if (train_ca || train_ca_vref) {
+                wval = dst_timing.shadow_regs_ca_train_arr[i];
+            } else if (train_quse || train_quse_vref) {
+                wval = dst_timing.shadow_regs_quse_train_arr[i];
+            } else if (train_wr || train_wr_vref || train_rd || train_rd_vref) {
+                wval = dst_timing.shadow_regs_rdwr_train_arr[i];
+            } else {
+                wval = dst_timing.burst_regs_arr[i];
+            }
+
+
+            if (dram_type != DRAM_TYPE_LPDDR4 &&
+                (var == EMC_MRW6      || var == EMC_MRW7 ||
+                 var == EMC_MRW8      || var == EMC_MRW9 ||
+                 var == EMC_MRW10     || var == EMC_MRW11 ||
+                 var == EMC_MRW12     || var == EMC_MRW13 ||
+                 var == EMC_MRW14     || var == EMC_MRW15 ||
+                 var == EMC_TRAINING_CTRL))
+            {
+                continue;
+            }
+
+            if (var == EMC_CFG) {
+                wval &= (dram_type == DRAM_TYPE_LPDDR4) ? 0x0FFFFFFF : 0xCFFFFFFF;
+            } else if ((var == EMC_ZCAL_INTERVAL) && opt_zcal_en_cc) {
+                wval = 0; /* EMC_ZCAL_INTERVAL reset value. */
+            } else if (var == EMC_PMACRO_AUTOCAL_CFG_COMMON) {
+                wval |= (1 << 16);
+            } else if (var == EMC_PMACRO_DATA_PAD_TX_CTRL) {
+                wval &= 0xFEFEFDFD;
+            } else if (var == EMC_PMACRO_CMD_PAD_TX_CTRL) {
+                wval &= 0xFAFEFDFD;
+                wval |= 0x04000000;
+            } else if (var == EMC_PMACRO_BRICK_CTRL_RFU1) {
+                wval &= 0xf800f800;
+            } else if (var == EMC_PMACRO_COMMON_PAD_TX_CTRL) {
+                wval &= 0xfffffff0;
+            } else if (var == EMC_TRAINING_CTRL) {
+                wval |= train_second_rank ? (1 << 14) : 0;
+            }
+
+            reg::Write(s_emc_mapping + var, wval);
+        }
+
+        if (dram_type == DRAM_TYPE_LPDDR4) {
+            /* Use the current timing when training. */
+            if (training_enabled) {
+                mrw_req = (23 << 16) | (src_timing.run_clocks & 0xFF);
+            } else {
+                mrw_req = (23 << 16) | (dst_timing.run_clocks & 0xFF);
+            }
+
+            reg::Write(s_emc_mapping + EMC_MRW, mrw_req);
+        }
+
+        /* Per channel burst registers. */
+        const bool dual_channel = reg::GetField(fbio_cfg7, EMC_REG_BITS_MASK(FBIO_CFG7_CH1_ENABLE)) == EMC_FBIO_CFG7_CH1_ENABLE_ENABLE;
+        for (u32 i = 0; i < dst_timing.num_burst_per_ch; i++) {
+            if (!PerChannelBurstRegisters[i]) {
+                continue;
+            }
+
+            const u32 addr = PerChannelBurstRegisters[i];
+            const u32 base = addr & ~0xFFF;
+            const u32 off  = addr &  0xFFF;
+
+            if (dram_type != DRAM_TYPE_LPDDR4 &&
+                (off == EMC_MRW6  ||
+                 off == EMC_MRW7  ||
+                 off == EMC_MRW8  ||
+                 off == EMC_MRW9  ||
+                 off == EMC_MRW10 ||
+                 off == EMC_MRW11 ||
+                 off == EMC_MRW12 ||
+                 off == EMC_MRW13 ||
+                 off == EMC_MRW14 ||
+                 off == EMC_MRW15)
+                )
+            {
+                continue;
+            }
+
+            /* Filter out second channel if not in DUAL_CHANNEL mode. */
+            if (!dual_channel && base == EMC1_BASE) {
+                continue;
+            }
+
+            /* Write the value. */
+            reg::Write(GetEmcRegisterAddress(addr), dst_timing.burst_perch_regs_arr[i]);
+        }
+
+        /* Vref regs. */
+        for (u32 i = 0; i < dst_timing.vref_num; i++) {
+            if (!PerChannelVrefRegisters[i]) {
+                continue;
+            }
+
+            const u32 addr = PerChannelVrefRegisters[i];
+            const u32 base = addr & ~0xFFF;
+
+            /* Filter out second channel if not in DUAL_CHANNEL mode. */
+            if (!dual_channel && base == EMC1_BASE) {
+                continue;
+            }
+
+            /* Write the value. */
+            reg::Write(GetEmcRegisterAddress(addr), dst_timing.vref_perch_regs_arr[i]);
+        }
+
+        /* Training regs. */
+        if (training_enabled) {
+            for (u32 i = 0; i < dst_timing.training_mod_num; i++) {
+                if (!PerChannelTrainingModRegisters[i]) {
+                    continue;
+                }
+
+                const u32 addr = PerChannelTrainingModRegisters[i];
+                const u32 base = addr & ~0xFFF;
+
+                /* Filter out second channel if not in DUAL_CHANNEL mode. */
+                if (!dual_channel && base == EMC1_BASE) {
+                    continue;
+                }
+
+                /* Write the value. */
+                reg::Write(GetEmcRegisterAddress(addr), dst_timing.training_mod_regs_arr[i]);
+            }
+        }
+
+        /* Trimmers. */
+        for (u32 i = 0; i < dst_timing.num_trim; i++) {
+            if (!TrimRegisters[i]) {
+                continue;
+            }
+
+            const u32 addr = TrimRegisters[i];
+            const u32 ofs  = addr &  0xFFF;
+
+            u32 wval = dst_timing.trim_regs_arr[i];
+
+            if (compensate_trimmer_applicable &&
+                (ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_0 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_1 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_2 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_3 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_0 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_1 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_2 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_3 ||
+                 ofs == EMC_DATA_BRLSHFT_0 ||
+                 ofs == EMC_DATA_BRLSHFT_1))
+            {
+                wval = ApplyPeriodicCompensationTrimmer(dst_timing, ofs);
+            }
+
+            /* Write the value. */
+            reg::Write(GetEmcRegisterAddress(addr), wval);
+        }
+
+        /* Per-channel trimmers. */
+        for (u32 i = 0; i < dst_timing.num_trim_per_ch; i++) {
+            if (!PerChannelTrimRegisters[i]) {
+                continue;
+            }
+
+            const u32 addr = PerChannelTrimRegisters[i];
+            const u32 base = addr & ~0xFFF;
+            const u32 ofs  = addr &  0xFFF;
+
+            /* Filter out second channel if not in DUAL_CHANNEL mode. */
+            if (!dual_channel && base == EMC1_BASE) {
+                continue;
+            }
+
+            u32 wval = dst_timing.trim_perch_regs_arr[i];
+
+            if (compensate_trimmer_applicable &&
+                (ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_0 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_1 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_2 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_3 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_0 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_1 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_2 ||
+                 ofs == EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_3 ||
+                 ofs == EMC_DATA_BRLSHFT_0 ||
+                 ofs == EMC_DATA_BRLSHFT_1))
+            {
+                wval = ApplyPeriodicCompensationTrimmer(dst_timing, ofs);
+            }
+
+            /* Write the value. */
+            reg::Write(GetEmcRegisterAddress(addr), wval);
+        }
+
+        if (training_enabled) {
+            if (train_wr && dst_timing.periodic_training && (dram_type == DRAM_TYPE_LPDDR4)) {
+                PeriodicCompensationHandler(WRITE_TRAINING_SEQUENCE, dram_dev_num, fbio_cfg7, src_timing, dst_timing);
+            }
+        } else {
+            /* Write burst_mc_regs. */
+            for (u32 i = 0; i < dst_timing.num_mc_regs; i++) {
+                WriteMcRegister(BurstMcRegisters[i] - MC_BASE, dst_timing.burst_mc_regs_arr[i]);
+            }
+        }
+
+        /* Registers to be programmed on the faster clock. */
+        if (!training_enabled && (dst_timing.rate_khz < src_timing.rate_khz)) {
+            for (u32 i = 0; i < dst_timing.num_up_down; i++) {
+                WriteMcRegister(LaScaleRegisters[i] - MC_BASE, dst_timing.la_scale_regs_arr[i]);
+            }
+        }
+
+        /* Step 9:
+         *   LPDDR4 section A.
+         */
+        if (dram_type == DRAM_TYPE_LPDDR4) {
+            reg::Write(s_emc_mapping + EMC_ZCAL_INTERVAL, emc_zcal_interval);
+            reg::Write(s_emc_mapping + EMC_ZCAL_WAIT_CNT, emc_zcal_wait_cnt_new);
+            reg::Write(s_emc_mapping + EMC_DBG, emc_dbg_o | 0x40000002);
+            reg::Write(s_emc_mapping + EMC_ZCAL_INTERVAL, emc_zcal_interval);
+            reg::Write(s_emc_mapping + EMC_DBG, emc_dbg_o);
+
+            if (training_enabled) {
+                SetShadowBypass(ACTIVE);
+
+                reg::Write(s_emc_mapping + EMC_PMACRO_AUTOCAL_CFG_COMMON, dst_timing.burst_regs.emc_pmacro_autocal_cfg_common | (1 << 16));
+
+                if (train_ca || train_ca_vref) {
+                    reg::Write(s_emc_mapping + EMC_FBIO_CFG5, src_timing.burst_regs.emc_fbio_cfg5 | (1 << 27));
+                }
+
+                SetShadowBypass(ASSEMBLY);
+
+                if (dual_channel) {
+                    CcfifoWrite(EMC_CFG_SYNC, 0, 0);
+                }
+
+                /* Change CFG_SWAP. */
+                CcfifoWrite(EMC_DBG, ((emc_dbg_o & 0xF3FFFFFF) | 0x4000000), 0);
+            }
+        }
+
+        /* Step 10:
+         *   LPDDR4 and DDR3 common section.
+         */
+        if (opt_dvfs_mode == MAN_SR || dram_type == DRAM_TYPE_LPDDR4) {
+            if (dram_type == DRAM_TYPE_LPDDR4) {
+                CcfifoWrite(EMC_SELF_REF, 0x101, 0);
+            } else {
+                CcfifoWrite(EMC_SELF_REF, 0x1, 0);
+            }
+
+            if (!(train_ca || train_ca_vref) && (dram_type == DRAM_TYPE_LPDDR4) && (source_clock_period <= zqcal_before_cc_cutoff)) {
+                CcfifoWrite(EMC_MRW3, mr13_flip_fspwr ^ 0x40, 0);
+                CcfifoWrite(EMC_MRW6, (dst_timing.burst_regs.emc_mrw6 & 0xFFFF3F3F) | (src_timing.burst_regs.emc_mrw6 & 0x0000C0C0), 0);
+                CcfifoWrite(EMC_MRW14, (dst_timing.burst_regs.emc_mrw14 & 0xFFFF0707) | (src_timing.burst_regs.emc_mrw14 & 0x00003838), 0);
+
+                if (dram_dev_num == TWO_RANK) {
+                    CcfifoWrite(EMC_MRW7, (dst_timing.burst_regs.emc_mrw7 & 0xFFFF3F3F) | (src_timing.burst_regs.emc_mrw7 & 0x0000C0C0), 0);
+                    CcfifoWrite(EMC_MRW15, (dst_timing.burst_regs.emc_mrw15 & 0xFFFF0707) | (src_timing.burst_regs.emc_mrw15 & 0x00003838), 0);
+                }
+
+                if (opt_zcal_en_cc) {
+                    if ((dram_dev_num == ONE_RANK) || shared_zq_resistor) {
+                        CcfifoWrite(EMC_ZQ_CAL, 2 << 30 | (1 << 0), 0);
+                    } else {
+                        CcfifoWrite(EMC_ZQ_CAL, (1 << 0), 0);
+                    }
+                }
+            }
+        }
+
+        emc_dbg = emc_dbg_o;
+        if (dram_type == DRAM_TYPE_LPDDR4) {
+            if (training_enabled) {
+                /* Change CFG_SWAP. */
+                emc_dbg = ((emc_dbg_o & 0xF3FFFFFF) | 0x4000000 |  (1 << 30));
+                CcfifoWrite(EMC_DBG, emc_dbg, 0);
+            }
+            if (train_ca || train_ca_vref) {
+                CcfifoWrite(EMC_PMACRO_DATA_RX_TERM_MODE, src_timing.burst_regs.emc_pmacro_data_rx_term_mode & 0xFFFFFCCC, 0);
+
+                if ((dram_dev_num == TWO_RANK) && train_second_rank) {
+                    CcfifoWrite(EMC_MRW3, mr13_flip_fspop | 0x8, (1000 * src_timing.dram_timings.t_rp) / source_clock_period);
+                    CcfifoWrite(EMC_MRW3, mr13_catr_enable | 0x8, 0);
+                } else {
+                    CcfifoWrite(EMC_MRW3, mr13_catr_enable | 0x8, (1000 * src_timing.dram_timings.t_rp) / source_clock_period);
+                }
+
+                CcfifoWrite(EMC_TR_CTRL_0, 0x15A, 0);
+                CcfifoWrite(EMC_INTSTATUS, 0, 1000000 / source_clock_period);
+            } else {
+                CcfifoWrite(EMC_MRW3, mr13_flip_fspop | 0x8, (1000 * src_timing.dram_timings.t_rp) / source_clock_period);
+                CcfifoWrite(EMC_INTSTATUS, 0, tFC_lpddr4 / source_clock_period);
+            }
+        }
+
+        bool ref_b4_sref_en = false;
+        bool cya_issue_pc_ref = false;
+        bool cya_allow_ref_cc = false;
+
+        if ((dram_type == DRAM_TYPE_LPDDR4) || (opt_dvfs_mode != MAN_SR)) {
+            uint32_t t = 30 + (cya_allow_ref_cc ? (4000 * src_timing.dram_timings.t_rfc) + ((1000 * src_timing.dram_timings.t_rp) / source_clock_period) : 0);
+            CcfifoWrite(EMC_PIN, emc_pin_o & 0xFFFFFFF8, t);
+        }
+
+        uint32_t ref_delay_mult = 1;
+        ref_delay_mult += ref_b4_sref_en   ? 1 : 0;
+        ref_delay_mult += cya_allow_ref_cc ? 1 : 0;
+        ref_delay_mult += cya_issue_pc_ref ? 1 : 0;
+        uint32_t ref_delay = ref_delay_mult * ((1000 * src_timing.dram_timings.t_rp / source_clock_period) + (1000 * src_timing.dram_timings.t_rfc / source_clock_period)) + 20;
+
+        /* Step 11:
+         *   Ramp down.
+         */
+        CcfifoWrite(EMC_CFG_SYNC, 0, (dram_type == DRAM_TYPE_LPDDR4) ? 0 : ref_delay);
+        CcfifoWrite(EMC_DBG, emc_dbg | ((1 << 1) | (1 << 30)), 0);
+        uint32_t ramp_down_wait = DvfsPowerRampDown(false, src_timing, dst_timing, source_clock_period);
+
+        /* Step 12:
+         *   Trigger the clock change.
+         */
+        CcfifoWrite(EMC_STALL_THEN_EXE_AFTER_CLKCHANGE, 1, 0);
+        if (!training_enabled) {
+            CcfifoWrite(EMC_DBG, (emc_dbg & ~(1 << 30)) | (1 << 1), 0);
+        }
+
+        /* Step 13:
+         *   Ramp up.
+         */
+        uint32_t ramp_up_wait = DvfsPowerRampUp(false, src_timing, dst_timing, training, destination_clock_period);
+        CcfifoWrite(EMC_DBG, emc_dbg, 0);
+
+        /* Step 14:
+         *   Bringup CKE pins.
+         */
+        if ((dram_type == DRAM_TYPE_LPDDR4)) {
+            uint32_t r = emc_pin_o & 0xFFFFFFF8;
+            if (train_ca || train_ca_vref) {
+                if (dram_dev_num == TWO_RANK) {
+                    if (train_second_rank) {
+                        CcfifoWrite(EMC_PIN, r | 5, 0);
+                    } else {
+                        CcfifoWrite(EMC_PIN, r | 6, 0);
+                    }
+                } else {
+                    CcfifoWrite(EMC_PIN, r, 0);
+                }
+            } else if (dram_dev_num == TWO_RANK) {
+                CcfifoWrite(EMC_PIN, r | 7, 0);
+            } else {
+                CcfifoWrite(EMC_PIN, r | 1, 0);
+            }
+        }
+
+        /* Step 15:
+         *   Calculate zqlatch wait time; has dependency on ramping times.
+         */
+        if (source_clock_period <= zqcal_before_cc_cutoff) {
+            int t = (int)(ramp_up_wait + ramp_down_wait) / (int)destination_clock_period;
+            zq_latch_dvfs_wait_time = (int)tZQCAL_lpddr4_fc_adj - t;
+        } else {
+            zq_latch_dvfs_wait_time = tZQCAL_lpddr4_fc_adj - util::DivideUp(1000 * dst_timing.dram_timings.t_pdex, destination_clock_period);
+        }
+
+        if (!(train_ca || train_ca_vref) && (dram_type == DRAM_TYPE_LPDDR4) && opt_zcal_en_cc) {
+            if (dram_dev_num == ONE_RANK) {
+                if (source_clock_period > zqcal_before_cc_cutoff) {
+                    CcfifoWrite(EMC_ZQ_CAL, (2 << 30) | (1 << 0), util::DivideUp(1000 * dst_timing.dram_timings.t_pdex, destination_clock_period));
+                }
+
+                if (!training_enabled) {
+                    CcfifoWrite(EMC_MRW3, (mr13_flip_fspop & 0xF3FFFFF7) | 0xC000000, util::DivideUp(1000 * dst_timing.dram_timings.t_pdex, destination_clock_period));
+                    CcfifoWrite(EMC_SELF_REF, 0x100, 0);
+                    CcfifoWrite(EMC_REF, 0, 0);
+                }
+
+                CcfifoWrite(EMC_ZQ_CAL, (2 << 30) | (1 << 1), std::max<int>(0, zq_latch_dvfs_wait_time));
+            } else if (shared_zq_resistor) {
+                if (source_clock_period > zqcal_before_cc_cutoff) {
+                    CcfifoWrite(EMC_ZQ_CAL, (2 << 30) | (1 << 0), util::DivideUp(1000 * dst_timing.dram_timings.t_pdex, destination_clock_period));
+                }
+
+                CcfifoWrite(EMC_ZQ_CAL, (2 << 30) | (1 << 1), std::max<int>(0, zq_latch_dvfs_wait_time) + util::DivideUp(1000 * dst_timing.dram_timings.t_pdex, destination_clock_period));
+                CcfifoWrite(EMC_ZQ_CAL, (1 << 30) | (1 << 1), 0);
+
+                if (!training_enabled) {
+                    CcfifoWrite(EMC_MRW3, (mr13_flip_fspop & 0xF3FFFFF7) | 0xC000000, 0);
+                    CcfifoWrite(EMC_SELF_REF, 0x100, 0);
+                    CcfifoWrite(EMC_REF, 0, 0);
+                }
+
+                CcfifoWrite(EMC_ZQ_CAL, (1 << 30) | (1 << 1), tZQCAL_lpddr4 / destination_clock_period);
+            } else {
+                if (source_clock_period > zqcal_before_cc_cutoff) {
+                    CcfifoWrite(EMC_ZQ_CAL, (1 << 0), util::DivideUp(1000 * dst_timing.dram_timings.t_pdex, destination_clock_period));
+                }
+
+                if (!training_enabled) {
+                    CcfifoWrite(EMC_MRW3, (mr13_flip_fspop & 0xF3FFFFF7) | 0xC000000, util::DivideUp(1000 * dst_timing.dram_timings.t_pdex, destination_clock_period));
+                    CcfifoWrite(EMC_SELF_REF, 0x100, 0);
+                    CcfifoWrite(EMC_REF, 0, 0);
+                }
+
+                CcfifoWrite(EMC_ZQ_CAL, (1 << 1), std::max<int>(0, zq_latch_dvfs_wait_time));
+            }
+        }
+
+        /* WAR: delay for zqlatch */
+        CcfifoWrite(EMC_INTSTATUS, 0, 10);
+
+        /* Step 16:
+         *   LPDDR4 Conditional Training Kickoff.
+         */
+        if (training_enabled && (dram_type == DRAM_TYPE_LPDDR4)) {
+            CcfifoWrite(EMC_INTSTATUS, 0, (1020000 / destination_clock_period));
+
+            uint32_t train_cmd = 0;
+
+            if (train_ca)
+                train_cmd |= (1 << 1);  /* CA */
+            if (train_ca_vref)
+                train_cmd |= (1 << 5);  /* CA_VREF */
+            if (train_quse)
+                train_cmd |= (1 << 4);  /* QUSE */
+            if (train_quse_vref)
+                train_cmd |= (1 << 8);  /* QUSE_VREF */
+            if (train_wr)
+                train_cmd |= (1 << 3);  /* WR */
+            if (train_wr_vref)
+                train_cmd |= (1 << 6);  /* WR_VREF */
+            if (train_rd)
+                train_cmd |= (1 << 2);  /* RD */
+            if (train_rd_vref)
+                train_cmd |= (1 << 7);  /* RD_VREF */
+
+            train_cmd |= (1 << 31);     /* GO */
+
+            CcfifoWrite(EMC_TRAINING_CMD, train_cmd, 0);
+
+            if (bg_regulator_mode_change) {
+                if (enable_bg_regulator)
+                    CcfifoWrite(EMC_PMACRO_BG_BIAS_CTRL_0, src_timing.burst_regs.emc_pmacro_bg_bias_ctrl_0 & ~(1 << 0), 0);
+                else
+                    CcfifoWrite(EMC_PMACRO_BG_BIAS_CTRL_0, src_timing.burst_regs.emc_pmacro_bg_bias_ctrl_0 & ~(1 << 2), 0);
+            }
+
+            CcfifoWrite(EMC_SWITCH_BACK_CTRL, 1, 0);
+
+            if (!(train_ca || train_ca_vref) || train_second_rank) {
+                CcfifoWrite(EMC_MRW3, mr13_flip_fspop ^ 0xC0, 0);
+                CcfifoWrite(EMC_INTSTATUS, 0, (1000000 / destination_clock_period));
+            }
+
+            CcfifoWrite(EMC_PIN, emc_pin_o & 0xFFFFFFF8, 0);
+            CcfifoWrite(EMC_CFG_SYNC, 0, 0);
+            CcfifoWrite(EMC_DBG, emc_dbg | ((1 << 30) | (1 << 1)), 0);
+
+            DvfsPowerRampDown(true, src_timing, dst_timing, destination_clock_period);
+
+            CcfifoWrite(EMC_STALL_THEN_EXE_AFTER_CLKCHANGE, 1, 0);
+            CcfifoWrite(EMC_DBG, (emc_dbg & ~(1 << 30)) | (1 << 1), 0);
+
+            DvfsPowerRampUp(true, src_timing, dst_timing, training, source_clock_period);
+
+            CcfifoWrite(EMC_DBG, emc_dbg, 0);
+
+            if (dram_dev_num == TWO_RANK) {
+                CcfifoWrite(EMC_PIN, emc_pin_o | 7, 0);
+            } else {
+                CcfifoWrite(EMC_PIN, ((emc_pin_o & 0xFFFFFFF8) | 1), 0);
+            }
+
+            if (train_ca || train_ca_vref) {
+                CcfifoWrite(EMC_TR_CTRL_0, 0x4A, (200000 / source_clock_period));
+                CcfifoWrite(EMC_TR_CTRL_0, 0x40, (1000000 / source_clock_period));
+                CcfifoWrite(EMC_MRW3, mr13_catr_enable & 0xFFFFFFFE, 0);
+                CcfifoWrite(EMC_INTSTATUS, 0, (1000000 / source_clock_period));
+                CcfifoWrite(EMC_PMACRO_DATA_RX_TERM_MODE, src_timing.burst_regs.emc_pmacro_data_rx_term_mode, 0);
+            }
+
+            CcfifoWrite(EMC_DBG, emc_dbg_o, 0);
+
+            if (opt_zcal_en_cc) {
+                CcfifoWrite(EMC_ZQ_CAL, (2 << 30) | (1 << 0), 0);
+                CcfifoWrite(EMC_ZQ_CAL, (2 << 30) | (1 << 1), (1000000 / source_clock_period));
+
+                if (dram_dev_num == TWO_RANK) {
+                    if (shared_zq_resistor) {
+                        if (!(train_ca || train_ca_vref) || train_second_rank) {
+                            CcfifoWrite(EMC_ZQ_CAL, (1 << 30) | (1 << 0), 0);
+                            CcfifoWrite(EMC_ZQ_CAL, (1 << 30) | (1 << 1), (1000000 / source_clock_period));
+
+                            if (!(train_ca || train_ca_vref))
+                                CcfifoWrite(EMC_MRW3, ((mr13_flip_fspop ^ 0xC0) & 0xF3FFFFF7) | 0xC000000, 0);
+                        }
+
+                        CcfifoWrite(EMC_SELF_REF, 0x100, 0);
+                        skip_zqcal = true;
+                    } else {
+                        if ((train_ca || train_ca_vref) && !train_second_rank) {
+                            CcfifoWrite(EMC_SELF_REF, 0x100, 0);
+                            skip_zqcal = true;
+                        } else {
+                            CcfifoWrite(EMC_ZQ_CAL, (1 << 30) | (1 << 0), 0);
+                            CcfifoWrite(EMC_ZQ_CAL, (1 << 30) | (1 << 1), (1000000 / source_clock_period));
+                        }
+                    }
+                }
+            }
+
+            if (!skip_zqcal) {
+                if (!(train_ca || train_ca_vref))
+                    CcfifoWrite(EMC_MRW3, ((mr13_flip_fspop ^ 0xC0) & 0xF3FFFFF7) | 0xC000000, 0);
+
+                CcfifoWrite(EMC_SELF_REF, 0x100, 0);
+            }
+        }
+
+        if (!skip_zqcal) {
+            /* Step 17:
+             *   MANSR exit self refresh.
+             */
+
+            if ((opt_dvfs_mode == MAN_SR) && (dram_type != DRAM_TYPE_LPDDR4))
+                CcfifoWrite(EMC_SELF_REF, 0, 0);
+
+            /* Step 18:
+             *   Send MRWs to LPDDR3/DDR3.
+             */
+
+            if (dram_type == DRAM_TYPE_LPDDR2) {
+                CcfifoWrite(EMC_MRW2, dst_timing.emc_mrw2, 0);
+                CcfifoWrite(EMC_MRW, dst_timing.emc_mrw, 0);
+
+                if (is_lpddr3) {
+                    CcfifoWrite(EMC_MRW4, dst_timing.emc_mrw4, 0);
+                }
+            } else if (dram_type == DRAM_TYPE_DDR4) {
+                if (opt_dll_mode == DLL_ON) {
+                    CcfifoWrite(EMC_EMRS, dst_timing.emc_emrs & ~(1 << 26), 0);
+                }
+                CcfifoWrite(EMC_EMRS2, dst_timing.emc_emrs2 & ~(1 << 26), 0);
+                CcfifoWrite(EMC_MRS, dst_timing.emc_mrs | (1 << 26), 0);
+            }
+
+            /* Step 19:
+             *   ZQCAL for LPDDR3/DDR3
+             */
+
+            if (opt_zcal_en_cc) {
+                if (dram_type == DRAM_TYPE_LPDDR2) {
+                    uint32_t r;
+                    uint32_t zq_op = opt_cc_short_zcal ? 0x56 : 0xAB;
+                    uint32_t zcal_wait_time_ps = opt_cc_short_zcal ? 90000 : 360000;
+                    uint32_t zcal_wait_time_clocks = util::DivideUp(zcal_wait_time_ps, destination_clock_period);
+                    r = (zcal_wait_time_clocks << 16) | (zcal_wait_time_clocks << 0);
+
+                    CcfifoWrite(EMC_MRS_WAIT_CNT2, r, 0);
+                    CcfifoWrite(EMC_MRW, (2 << 30) | (1 << 27) | (10 << 16) | (zq_op << 0), 0);
+
+                    if (dram_dev_num == TWO_RANK) {
+                        r = (1 << 30) | (1 << 27) | (10 << 16) | (zq_op << 0);
+                        CcfifoWrite(EMC_MRW, r, 0);
+                    }
+                } else if (dram_type == DRAM_TYPE_DDR4) {
+                    uint32_t zq_op = opt_cc_short_zcal ? 0 : (1 << 4);
+                    CcfifoWrite(EMC_ZQ_CAL, zq_op | (2 << 30) | (1 << 0), 0);
+
+                    if (dram_dev_num == TWO_RANK) {
+                        CcfifoWrite(EMC_ZQ_CAL, zq_op | (1 << 30) | (1 << 0), 0);
+                    }
+                }
+            }
+        }
+
+        if (bg_regulator_mode_change) {
+            SetShadowBypass(ACTIVE);
+
+            uint32_t bg_regulator_switch_complete_wait_clks = ramp_up_wait > 1250000 ? 0 : (1250000 - ramp_up_wait) / destination_clock_period;
+
+            if (training_enabled) {
+                bg_regulator_switch_complete_wait_clks = (1250000 / source_clock_period);
+                CcfifoWrite(EMC_PMACRO_BG_BIAS_CTRL_0, src_timing.burst_regs.emc_pmacro_bg_bias_ctrl_0, bg_regulator_switch_complete_wait_clks);
+            } else {
+                CcfifoWrite(EMC_PMACRO_BG_BIAS_CTRL_0, dst_timing.burst_regs.emc_pmacro_bg_bias_ctrl_0, bg_regulator_switch_complete_wait_clks);
+            }
+
+            SetShadowBypass(ASSEMBLY);
+        }
+
+        /* Step 20:
+         *   Issue ref and optional QRST.
+         */
+        if (training_enabled || (dram_type != DRAM_TYPE_LPDDR4)) {
+            CcfifoWrite(EMC_REF, 0, 0);
+        }
+
+        if (opt_do_sw_qrst) {
+            CcfifoWrite(EMC_ISSUE_QRST, 1, 0);
+            CcfifoWrite(EMC_ISSUE_QRST, 0, 2);
+        }
+
+        /* Step 21:
+         *   Restore ZCAL and ZCAL interval.
+         */
+        if (save_restore_clkstop_pd || opt_zcal_en_cc) {
+            SetShadowBypass(ACTIVE);
+
+            if (opt_zcal_en_cc) {
+                if (training_enabled) {
+                    CcfifoWrite(EMC_ZCAL_INTERVAL, src_timing.burst_regs.emc_zcal_interval, 0);
+                } else if (dram_type != DRAM_TYPE_LPDDR4) {
+                    CcfifoWrite(EMC_ZCAL_INTERVAL, dst_timing.burst_regs.emc_zcal_interval, 0);
+                }
+            }
+
+            if (save_restore_clkstop_pd) {
+                CcfifoWrite(EMC_CFG, dst_timing.burst_regs.emc_cfg & ~(1 << 28), 0);
+            }
+
+            if (training_enabled && (dram_type == DRAM_TYPE_LPDDR4)) {
+                CcfifoWrite(EMC_SEL_DPD_CTRL, src_timing.emc_sel_dpd_ctrl, 0);
+            }
+
+            SetShadowBypass(ASSEMBLY);
+        }
+
+        /* Step 22:
+         *   Restore EMC_CFG_PIPE_CLK.
+         */
+        CcfifoWrite(EMC_CFG_PIPE_CLK, emc_cfg_pipe_clk_o, 0);
+
+        if (bg_regulator_mode_change) {
+            if (enable_bg_regulator) {
+                reg::Write(s_emc_mapping + EMC_PMACRO_BG_BIAS_CTRL_0, dst_timing.burst_regs.emc_pmacro_bg_bias_ctrl_0 & ~(1 << 2));
+            } else {
+                reg::Write(s_emc_mapping + EMC_PMACRO_BG_BIAS_CTRL_0, dst_timing.burst_regs.emc_pmacro_bg_bias_ctrl_0 & ~(1 << 0));
+            }
+        }
+
+        /* Step 23:
+         *   Do clock change.
+         */
+        if (training_enabled) {
+            u32 cur_clk_src = ReadCarReg(CLK_RST_CONTROLLER_CLK_SOURCE_EMC);
+            WriteCarReg(CLK_RST_CONTROLLER_CLK_SOURCE_EMC_SAFE, cur_clk_src);
+            ChangeDllSrc(src_timing, cur_clk_src);
+        }
+
+        uint32_t cfg_dig_dll_tmp = (reg::Read(s_emc_mapping + EMC_CFG_DIG_DLL) & 0xFFFFFF24) | 0x88;
+        reg::Write(s_emc_mapping + EMC_CFG_DIG_DLL, cfg_dig_dll_tmp);
+
+        WriteCarReg(CLK_RST_CONTROLLER_CLK_SOURCE_EMC, next_clk_src);
+        WaitForUpdate(EMC_INTSTATUS, 0x10, true, fbio_cfg7);
+
+        /* Step 24:
+         *   Save training results.
+         */
+        if (training_enabled) {
+            uint32_t emc_dbg_tmp = reg::Read(s_emc_mapping + EMC_DBG);
+            reg::Write(s_emc_mapping + EMC_DBG, emc_dbg_tmp | 1);       /* Set READ_MUX to ASSEMBLY. */
+
+            /* Save CA results. */
+            if (train_ca) {
+                dst_timing.trim_perch_regs.emc0_cmd_brlshft_0 = reg::Read(s_emc0_mapping + EMC_CMD_BRLSHFT_0);
+                dst_timing.trim_perch_regs.emc1_cmd_brlshft_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_CMD_BRLSHFT_1): 0;
+                dst_timing.trim_regs.emc_pmacro_ob_ddll_long_dq_rank0_4 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_4);
+                dst_timing.trim_regs.emc_pmacro_ob_ddll_long_dq_rank0_5 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_5) : 0;
+
+                if (train_bit_level) {
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_cmd0_0 = reg::Read(s_emc_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_CMD0_0);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_cmd0_1 = reg::Read(s_emc_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_CMD0_1);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_cmd0_2 = reg::Read(s_emc_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_CMD0_2);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_cmd1_0 = reg::Read(s_emc_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_CMD1_0);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_cmd1_1 = reg::Read(s_emc_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_CMD1_1);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_cmd1_2 = reg::Read(s_emc_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_CMD1_2);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_cmd2_0 = reg::Read(s_emc_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_CMD2_0);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_cmd2_1 = reg::Read(s_emc_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_CMD2_1);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_cmd2_2 = reg::Read(s_emc_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_CMD2_2);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_cmd3_0 = reg::Read(s_emc_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_CMD3_0);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_cmd3_1 = reg::Read(s_emc_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_CMD3_1);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_cmd3_2 = reg::Read(s_emc_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_CMD3_2);
+                }
+            }
+
+            /* Save CA_VREF results. */
+            if (train_ca_vref) {
+                dst_timing.burst_perch_regs.emc0_mrw10 = (reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_CA_VREF) & 0xFFFF) | 0x880C0000;
+                dst_timing.burst_perch_regs.emc1_mrw10 = (dual_channel ? reg::Read(s_emc1_mapping + EMC_TRAINING_OPT_CA_VREF) & 0xFFFF : 0) | 0x880C0000;
+
+                if (dram_dev_num == TWO_RANK) {
+                    dst_timing.burst_perch_regs.emc0_mrw11 = ((reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_CA_VREF) >> 16) & 0xFF) | (reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_CA_VREF) >> 24 << 8) | (0x480C0000 & 0xFFFFFF00);
+                    dst_timing.burst_perch_regs.emc1_mrw11 = (((dual_channel ? reg::Read(s_emc1_mapping + EMC_TRAINING_OPT_CA_VREF) : 0) >> 16) & 0xFF) | ((dual_channel ? reg::Read(s_emc1_mapping + EMC_TRAINING_OPT_CA_VREF) : 0) >> 24 << 8) | (0x480C0000 & 0xFFFFFF00);
+                } else {
+                    dst_timing.burst_perch_regs.emc0_mrw11 = ((reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_CA_VREF) >> 16) & 0xFF) | (reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_CA_VREF) >> 24 << 8) | (0xC80C0000 & 0xFFFFFF00);
+                    dst_timing.burst_perch_regs.emc1_mrw11 = (((dual_channel ? reg::Read(s_emc1_mapping + EMC_TRAINING_OPT_CA_VREF) : 0) >> 16) & 0xFF) | ((dual_channel ? reg::Read(s_emc1_mapping + EMC_TRAINING_OPT_CA_VREF) : 0) >> 24 << 8) | (0xC80C0000 & 0xFFFFFF00);
+                }
+            }
+
+            /* Save QUSE results. */
+            if (train_quse || train_rd) {
+                dst_timing.trim_perch_regs.emc0_quse_brlshft_0 = reg::Read(s_emc0_mapping + EMC_QUSE_BRLSHFT_0);
+                dst_timing.trim_perch_regs.emc1_quse_brlshft_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_QUSE_BRLSHFT_1) : 0;
+
+                dst_timing.trim_regs.emc_pmacro_quse_ddll_rank0_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_QUSE_DDLL_RANK0_0);
+                dst_timing.trim_regs.emc_pmacro_quse_ddll_rank0_1= reg::Read(s_emc0_mapping + EMC_PMACRO_QUSE_DDLL_RANK0_1);
+                dst_timing.trim_regs.emc_pmacro_quse_ddll_rank0_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_QUSE_DDLL_RANK0_2) : 0;
+                dst_timing.trim_regs.emc_pmacro_quse_ddll_rank0_3 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_QUSE_DDLL_RANK0_3) : 0;
+
+                if (dram_dev_num == TWO_RANK) {
+                    dst_timing.trim_perch_regs.emc0_quse_brlshft_2 = reg::Read(s_emc0_mapping + EMC_QUSE_BRLSHFT_2);
+                    dst_timing.trim_perch_regs.emc1_quse_brlshft_3 = dual_channel ? reg::Read(s_emc1_mapping + EMC_QUSE_BRLSHFT_3) : 0;
+
+                    dst_timing.trim_regs.emc_pmacro_quse_ddll_rank1_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_QUSE_DDLL_RANK1_0);
+                    dst_timing.trim_regs.emc_pmacro_quse_ddll_rank1_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_QUSE_DDLL_RANK1_1);
+                    dst_timing.trim_regs.emc_pmacro_quse_ddll_rank1_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_QUSE_DDLL_RANK1_2) : 0;
+                    dst_timing.trim_regs.emc_pmacro_quse_ddll_rank1_3 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_QUSE_DDLL_RANK1_3) : 0;
+                }
+            }
+
+            /* Save QUSE_VREF results. */
+            if (train_quse_vref) {
+                if (dram_dev_num == TWO_RANK) {
+                    uint32_t emc0_opt_dqs_array[4] = {0};
+                    uint32_t emc1_opt_dqs_array[4] = {0};
+                    uint32_t emc1_training_opt_dqs_ib_vref_rank0_val = dual_channel ? reg::Read(s_emc1_mapping + EMC_TRAINING_OPT_DQS_IB_VREF_RANK0) : 0;
+                    uint32_t emc1_training_opt_dqs_ib_vref_rank1_val = dual_channel ? reg::Read(s_emc1_mapping + EMC_TRAINING_OPT_DQS_IB_VREF_RANK1) : 0;
+
+                    for (int i = 0; i < 4; i++) {
+                        emc0_opt_dqs_array[i] = (reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_DQS_IB_VREF_RANK0) >> (8 * i)) & 0xFF;
+                        emc1_opt_dqs_array[i] = (emc1_training_opt_dqs_ib_vref_rank0_val >> (8 * i)) & 0xFF;
+                    }
+
+                    uint32_t ib_vref_dqs_0 = 0;
+                    uint32_t ib_vref_dqs_1 = 0;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        ib_vref_dqs_0 |= (emc0_opt_dqs_array[i] + ((reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_DQS_IB_VREF_RANK1) >> (8 * i)) & 0xFF)) >> 1 << (8 * i);
+                        ib_vref_dqs_1 |= (emc1_opt_dqs_array[i] + ((emc1_training_opt_dqs_ib_vref_rank1_val >> (8 * i)) & 0xFF)) >> 1 << (8 * i);
+                    }
+
+                    dst_timing.trim_regs.emc_pmacro_ib_vref_dqs_0 = ib_vref_dqs_0;
+                    dst_timing.trim_regs.emc_pmacro_ib_vref_dqs_1 = ib_vref_dqs_1;
+                }
+                else
+                {
+                    dst_timing.trim_regs.emc_pmacro_ib_vref_dqs_0 = reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQS_0);
+                    dst_timing.trim_regs.emc_pmacro_ib_vref_dqs_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_VREF_DQS_1) : 0;
+                }
+            }
+
+            /* Save RD results. */
+            if (train_rd) {
+                dst_timing.trim_regs.emc_pmacro_ib_ddll_long_dqs_rank0_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_LONG_DQS_RANK0_0);
+                dst_timing.trim_regs.emc_pmacro_ib_ddll_long_dqs_rank0_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_LONG_DQS_RANK0_1);
+                dst_timing.trim_regs.emc_pmacro_ib_ddll_long_dqs_rank0_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_LONG_DQS_RANK0_2) : 0;
+                dst_timing.trim_regs.emc_pmacro_ib_ddll_long_dqs_rank0_3 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_LONG_DQS_RANK0_3) : 0;
+
+                if (dram_dev_num == TWO_RANK) {
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_long_dqs_rank1_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_LONG_DQS_RANK1_0);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_long_dqs_rank1_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_LONG_DQS_RANK1_1);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_long_dqs_rank1_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_LONG_DQS_RANK1_2) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_long_dqs_rank1_3 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_LONG_DQS_RANK1_3) : 0;
+                }
+
+                if (train_bit_level) {
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte0_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE0_0);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte0_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE0_1);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte0_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE0_2);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte1_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE1_0);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte1_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE1_1);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte1_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE1_2);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte2_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE2_0);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte2_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE2_1);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte2_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE2_2);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte3_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE3_0);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte3_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE3_1);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte3_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE3_2);
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte4_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE4_0) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte4_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE4_1) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte4_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE4_2) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte5_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE5_0) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte5_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE5_1) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte5_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE5_2) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte6_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE6_0) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte6_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE6_1) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte6_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE6_2) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte7_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE7_0) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte7_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE7_1) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank0_byte7_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK0_BYTE7_2) : 0;
+
+                    if (dram_dev_num == TWO_RANK) {
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte0_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE0_0);
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte0_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE0_1);
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte0_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE0_2);
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte1_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE1_0);
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte1_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE1_1);
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte1_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE1_2);
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte2_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE2_0);
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte2_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE2_1);
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte2_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE2_2);
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte3_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE3_0);
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte3_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE3_1);
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte3_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE3_2);
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte4_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE4_0) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte4_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE4_1) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte4_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE4_2) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte5_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE5_0) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte5_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE5_1) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte5_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE5_2) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte6_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE6_0) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte6_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE6_1) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte6_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE6_2) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte7_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE7_0) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte7_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE7_1) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ib_ddll_short_dq_rank1_byte7_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_IB_DDLL_SHORT_DQ_RANK1_BYTE7_2) : 0;
+                    }
+                }
+
+                /* Save RD_VREF results. */
+                if (train_rd_vref) {
+                    uint8_t ib_vref_dq_byte0_icr = (reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_0) & 0x7F) + (dst_timing.save_restore_mod_regs[0] & 0x7F);
+                    if (dst_timing.save_restore_mod_regs[0] & 0x80000000)
+                        ib_vref_dq_byte0_icr = (reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_0) & 0x7F) - (dst_timing.save_restore_mod_regs[0] & 0x7F);
+
+                    uint8_t ib_vref_dq_byte1_icr = ((reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_0) >> 8) & 0x7F) + (dst_timing.save_restore_mod_regs[1] & 0x7F);
+                    if (dst_timing.save_restore_mod_regs[1] & 0x80000000)
+                        ib_vref_dq_byte1_icr = ((reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_0) >> 8) & 0x7F) - (dst_timing.save_restore_mod_regs[1] & 0x7F);
+
+                    uint8_t ib_vref_dq_byte2_icr = ((reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_0) >> 16) & 0x7F) + (dst_timing.save_restore_mod_regs[2] & 0x7F);
+                    if (dst_timing.save_restore_mod_regs[2] & 0x80000000)
+                        ib_vref_dq_byte2_icr = ((reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_0) >> 16) & 0x7F) - (dst_timing.save_restore_mod_regs[2] & 0x7F);
+
+                    uint8_t ib_vref_dq_byte3_icr = ((reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_0) >> 24) & 0x7F) + (dst_timing.save_restore_mod_regs[3] & 0x7F);
+                    if (dst_timing.save_restore_mod_regs[3] & 0x80000000)
+                        ib_vref_dq_byte3_icr = ((reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_0) >> 24) & 0x7F) - (dst_timing.save_restore_mod_regs[3] & 0x7F);
+
+                    dst_timing.trim_regs.emc_pmacro_ib_vref_dq_0 = ((ib_vref_dq_byte0_icr & 0x7F) | (ib_vref_dq_byte1_icr & 0x7F) << 8) | ((ib_vref_dq_byte2_icr & 0x7F) << 16) | ((ib_vref_dq_byte3_icr & 0x7F) << 24);
+
+                    uint8_t ib_vref_dq_byte4_icr = (reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_1) & 0x7F) + (dst_timing.save_restore_mod_regs[4] & 0x7F);
+                    if (dst_timing.save_restore_mod_regs[4] & 0x80000000)
+                        ib_vref_dq_byte4_icr = (reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_1) & 0x7F) - (dst_timing.save_restore_mod_regs[4] & 0x7F);
+
+                    uint8_t ib_vref_dq_byte5_icr = ((reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_1) >> 8) & 0x7F) + (dst_timing.save_restore_mod_regs[5] & 0x7F);
+                    if (dst_timing.save_restore_mod_regs[5] & 0x80000000)
+                        ib_vref_dq_byte5_icr = ((reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_1) >> 8) & 0x7F) - (dst_timing.save_restore_mod_regs[5] & 0x7F);
+
+                    uint8_t ib_vref_dq_byte6_icr = ((reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_1) >> 16) & 0x7F) + (dst_timing.save_restore_mod_regs[6] & 0x7F);
+                    if (dst_timing.save_restore_mod_regs[6] & 0x80000000)
+                        ib_vref_dq_byte6_icr = ((reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_1) >> 16) & 0x7F) - (dst_timing.save_restore_mod_regs[6] & 0x7F);
+
+                    uint8_t ib_vref_dq_byte7_icr = ((reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_1) >> 24) & 0x7F) + (dst_timing.save_restore_mod_regs[7] & 0x7F);
+                    if (dst_timing.save_restore_mod_regs[7] & 0x80000000)
+                        ib_vref_dq_byte7_icr = ((reg::Read(s_emc_mapping + EMC_PMACRO_IB_VREF_DQ_1) >> 24) & 0x7F) - (dst_timing.save_restore_mod_regs[7] & 0x7F);
+
+                    dst_timing.trim_regs.emc_pmacro_ib_vref_dq_1 = ((ib_vref_dq_byte4_icr & 0x7F) | (ib_vref_dq_byte5_icr & 0x7F) << 8) | ((ib_vref_dq_byte6_icr & 0x7F) << 16) | ((ib_vref_dq_byte7_icr & 0x7F) << 24);
+                }
+            }
+
+            /* Save WR results. */
+            if (train_wr) {
+                dst_timing.trim_perch_regs.emc0_data_brlshft_0 = reg::Read(s_emc0_mapping + EMC_DATA_BRLSHFT_0);
+                dst_timing.trim_perch_regs.emc1_data_brlshft_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_DATA_BRLSHFT_0) : 0;
+
+                if (dram_dev_num == TWO_RANK) {
+                    dst_timing.trim_perch_regs.emc0_data_brlshft_1 = reg::Read(s_emc0_mapping + EMC_DATA_BRLSHFT_1);
+                    dst_timing.trim_perch_regs.emc1_data_brlshft_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_DATA_BRLSHFT_1) : 0;
+                }
+
+                dst_timing.trim_regs.emc_pmacro_ob_ddll_long_dq_rank0_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_0);
+                dst_timing.trim_regs.emc_pmacro_ob_ddll_long_dq_rank0_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_1);
+                dst_timing.trim_regs.emc_pmacro_ob_ddll_long_dq_rank0_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_2) : 0;
+                dst_timing.trim_regs.emc_pmacro_ob_ddll_long_dq_rank0_3 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_LONG_DQ_RANK0_3) : 0;
+
+                if (dram_dev_num == TWO_RANK) {
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_long_dq_rank1_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_0);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_long_dq_rank1_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_1);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_long_dq_rank1_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_2) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_long_dq_rank1_3 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_LONG_DQ_RANK1_3) : 0;
+                }
+
+                if (train_bit_level) {
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte0_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE0_0);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte0_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE0_1);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte0_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE0_2);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte1_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE1_0);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte1_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE1_1);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte1_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE1_2);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte2_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE2_0);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte2_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE2_1);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte2_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE2_2);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte3_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE3_0);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte3_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE3_1);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte3_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE3_2);
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte4_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE4_0) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte4_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE4_1) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte4_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE4_2) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte5_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE5_0) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte5_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE5_1) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte5_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE5_2) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte6_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE6_0) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte6_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE6_1) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte6_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE6_2) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte7_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE7_0) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte7_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE7_1) : 0;
+                    dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank0_byte7_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK0_BYTE7_2) : 0;
+
+                    if (dram_dev_num == TWO_RANK) {
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte0_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE0_0);
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte0_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE0_1);
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte0_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE0_2);
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte1_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE1_0);
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte1_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE1_1);
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte1_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE1_2);
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte2_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE2_0);
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte2_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE2_1);
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte2_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE2_2);
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte3_0 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE3_0);
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte3_1 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE3_1);
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte3_2 = reg::Read(s_emc0_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE3_2);
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte4_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE4_0) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte4_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE4_1) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte4_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE4_2) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte5_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE5_0) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte5_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE5_1) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte5_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE5_2) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte6_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE6_0) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte6_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE6_1) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte6_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE6_2) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte7_0 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE7_0) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte7_1 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE7_1) : 0;
+                        dst_timing.trim_regs.emc_pmacro_ob_ddll_short_dq_rank1_byte7_2 = dual_channel ? reg::Read(s_emc1_mapping + EMC_PMACRO_OB_DDLL_SHORT_DQ_RANK1_BYTE7_2) : 0;
+                    }
+                }
+
+                /* Save WR_VREF results. */
+                if (train_wr_vref) {
+                    uint32_t emc1_ranks_sub_partitions = dual_channel ? reg::Read(s_emc1_mapping + EMC_TRAINING_OPT_DQ_OB_VREF) : 0;
+
+                    uint8_t emc0_ib_vref_dq_byte8_modded_plus = dst_timing.save_restore_mod_regs[8] + reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_DQ_OB_VREF);
+                    if (dst_timing.save_restore_mod_regs[8] & 0x80000000)
+                        emc0_ib_vref_dq_byte8_modded_plus = reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_DQ_OB_VREF) - dst_timing.save_restore_mod_regs[8];
+
+                    uint8_t emc0_mrw12_op_sp1 = ((reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_DQ_OB_VREF) & 0xFFFF) >> 8) + dst_timing.save_restore_mod_regs[9];
+                    if (dst_timing.save_restore_mod_regs[9] & 0x80000000)
+                        emc0_mrw12_op_sp1 = ((reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_DQ_OB_VREF) & 0xFFFF) >> 8) - dst_timing.save_restore_mod_regs[9];
+
+                    uint8_t emc0_mrw13_op_sp0 = ((reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_DQ_OB_VREF) >> 16) & 0xFF) + dst_timing.save_restore_mod_regs[8];
+                    if (dst_timing.save_restore_mod_regs[8] & 0x80000000)
+                        emc0_mrw13_op_sp0 = ((reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_DQ_OB_VREF) >> 16) & 0xFF) - dst_timing.save_restore_mod_regs[8];
+
+                    uint8_t emc0_ib_vref_dq_byte9_modded_a_plus = dst_timing.save_restore_mod_regs[9] + (reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_DQ_OB_VREF) >> 24);
+                    if (dst_timing.save_restore_mod_regs[9] & 0x80000000)
+                        emc0_ib_vref_dq_byte9_modded_a_plus = (reg::Read(s_emc0_mapping + EMC_TRAINING_OPT_DQ_OB_VREF) >> 24) - (uint8_t)dst_timing.save_restore_mod_regs[9];
+
+                    uint8_t emc0_ib_vref_dq_byte10_modded_plus = emc1_ranks_sub_partitions + dst_timing.save_restore_mod_regs[10];
+                    if (dst_timing.save_restore_mod_regs[10] & 0x80000000)
+                        emc0_ib_vref_dq_byte10_modded_plus = emc1_ranks_sub_partitions - dst_timing.save_restore_mod_regs[10];
+
+                    uint8_t emc0_ib_vref_dq_byte11_modded_plus = ((emc1_ranks_sub_partitions & 0xFFFF) >> 8) + dst_timing.save_restore_mod_regs[11];
+                    if (dst_timing.save_restore_mod_regs[11] & 0x80000000)
+                        emc0_ib_vref_dq_byte11_modded_plus = ((emc1_ranks_sub_partitions & 0xFFFF) >> 8) - dst_timing.save_restore_mod_regs[11];
+
+                    uint8_t emc1_mrw13_op_sp0 = ((emc1_ranks_sub_partitions >> 16) & 0xFF) + dst_timing.save_restore_mod_regs[10];
+                    if (dst_timing.save_restore_mod_regs[10] & 0x80000000)
+                        emc1_mrw13_op_sp0 = ((emc1_ranks_sub_partitions >> 16) & 0xFF) - dst_timing.save_restore_mod_regs[10];
+
+                    uint8_t emc1_mrw13_op_sp1 = (emc1_ranks_sub_partitions >> 24) + dst_timing.save_restore_mod_regs[11];
+                    if (dst_timing.save_restore_mod_regs[11] & 0x80000000)
+                        emc1_mrw13_op_sp1 = (emc1_ranks_sub_partitions >> 24) - dst_timing.save_restore_mod_regs[11];
+
+                    dst_timing.burst_perch_regs.emc1_mrw12 = (uint8_t)emc0_ib_vref_dq_byte10_modded_plus | 0x880E0000 | (emc0_ib_vref_dq_byte11_modded_plus << 8);
+                    dst_timing.burst_perch_regs.emc0_mrw12  = emc0_ib_vref_dq_byte8_modded_plus | 0x880E0000 | (emc0_mrw12_op_sp1 << 8);
+
+                    if (dram_dev_num == TWO_RANK) {
+                        dst_timing.burst_perch_regs.emc0_mrw13 = emc0_ib_vref_dq_byte9_modded_a_plus << 8 | emc0_mrw13_op_sp0 | 0x480E0000;
+                        dst_timing.burst_perch_regs.emc1_mrw13 = (emc1_mrw13_op_sp1 << 8) | emc1_mrw13_op_sp0 | 0x480E0000;
+                    } else {
+                        dst_timing.burst_perch_regs.emc0_mrw13 = emc0_ib_vref_dq_byte9_modded_a_plus << 8 | emc0_mrw13_op_sp0 | 0xC80E0000;
+                        dst_timing.burst_perch_regs.emc1_mrw13 = (emc1_mrw13_op_sp1 << 8) | emc1_mrw13_op_sp0 | 0xC80E0000;
+                    }
+                }
+            }
+
+            reg::Write(s_emc_mapping + EMC_DBG, emc_dbg_tmp);
+        }
+
+        /* Step 25:
+         *   Program MC updown registers.
+         */
+        if ((dst_timing.rate_khz > src_timing.rate_khz) && !training_enabled) {
+            for (u32 i = 0; i < dst_timing.num_up_down; i++) {
+                WriteMcRegister(LaScaleRegisters[i] - MC_BASE, dst_timing.la_scale_regs_arr[i]);
+            }
+
+            /* Request a timing update. */
+            TimingUpdate(fbio_cfg7);
+        }
+
+        /* Step 26:
+         *   Restore ZCAL registers.
+         */
+        if (dram_type == DRAM_TYPE_LPDDR4) {
+            SetShadowBypass(ACTIVE);
+            reg::Write(s_emc_mapping + EMC_ZCAL_WAIT_CNT, dst_timing.burst_regs.emc_zcal_wait_cnt);
+            reg::Write(s_emc_mapping + EMC_ZCAL_INTERVAL, dst_timing.burst_regs.emc_zcal_interval);
+            SetShadowBypass(ASSEMBLY);
+        }
+
+        if ((dram_type != DRAM_TYPE_LPDDR4)
+            && opt_zcal_en_cc
+            && !opt_short_zcal
+            && opt_cc_short_zcal)
+        {
+            SleepUs(2);
+
+            SetShadowBypass(ACTIVE);
+            if (dram_type == DRAM_TYPE_LPDDR2) {
+                reg::Write(s_emc_mapping + EMC_MRS_WAIT_CNT, dst_timing.burst_regs.emc_mrs_wait_cnt);
+            } else if (dram_type == DRAM_TYPE_DDR4) {
+                reg::Write(s_emc_mapping + EMC_ZCAL_WAIT_CNT, dst_timing.burst_regs.emc_zcal_wait_cnt);
+            }
+            SetShadowBypass(ASSEMBLY);
+        }
+
+        /* Step 27:
+         *   Restore EMC_CFG, FDPD registers.
+         */
+        SetShadowBypass(ACTIVE);
+        reg::Write(s_emc_mapping + EMC_CFG, dst_timing.burst_regs.emc_cfg);
+        SetShadowBypass(ASSEMBLY);
+        reg::Write(s_emc_mapping + EMC_FDPD_CTRL_CMD_NO_RAMP, dst_timing.emc_fdpd_ctrl_cmd_no_ramp);
+        reg::Write(s_emc_mapping + EMC_SEL_DPD_CTRL, dst_timing.emc_sel_dpd_ctrl);
+
+        /* Step 28:
+         *   Training recover.
+         */
+        if (training_enabled && (dram_type == DRAM_TYPE_LPDDR4)) {
+            SetShadowBypass(ACTIVE);
+            reg::Write(s_emc_mapping + EMC_CFG, dst_timing.burst_regs.emc_cfg);
+            reg::Write(s_emc_mapping + EMC_SEL_DPD_CTRL, dst_timing.emc_sel_dpd_ctrl);
+            reg::Write(s_emc_mapping + EMC_ZCAL_WAIT_CNT, src_timing.burst_regs.emc_zcal_wait_cnt);
+            reg::Write(s_emc_mapping + EMC_ZCAL_INTERVAL, src_timing.burst_regs.emc_zcal_interval);
+            reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG2, src_timing.emc_auto_cal_config2);
+            reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG3, src_timing.emc_auto_cal_config3);
+            reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG4, src_timing.emc_auto_cal_config4);
+            reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG5, src_timing.emc_auto_cal_config5);
+            reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG6, src_timing.emc_auto_cal_config6);
+            reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG7, src_timing.emc_auto_cal_config7);
+            reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG8, src_timing.emc_auto_cal_config8);
+            SetShadowBypass(ASSEMBLY);
+            reg::Write(s_emc_mapping + EMC_TR_DVFS, dst_timing.burst_regs.emc_tr_dvfs & ~(1 << 0));
+        }
+
+        SetShadowBypass(ACTIVE);
+        reg::Write(s_emc_mapping + EMC_PMACRO_AUTOCAL_CFG_COMMON, dst_timing.burst_regs.emc_pmacro_autocal_cfg_common);
+        SetShadowBypass(ASSEMBLY);
+
+        /* Step 29:
+         *   Power fix WAR.
+         */
+        reg::Write(s_emc_mapping + EMC_PMACRO_CFG_PM_GLOBAL_0, 0xFF0000);
+        reg::Write(s_emc_mapping + EMC_PMACRO_TRAINING_CTRL_0, 0x8);
+        reg::Write(s_emc_mapping + EMC_PMACRO_TRAINING_CTRL_1, 0x8);
+        reg::Write(s_emc_mapping + EMC_PMACRO_CFG_PM_GLOBAL_0, 0);
+
+        /* Step 30:
+         *   Re-enable autocal.
+         */
+        if (training_enabled) {
+            emc_auto_cal_config = src_timing.emc_auto_cal_config;
+
+            /* Restore FSP to account for switch back. Only needed in training. */
+            s_fsp_for_next_freq = !s_fsp_for_next_freq;
+        } else {
+            emc_auto_cal_config = dst_timing.emc_auto_cal_config;
+
+            if (dst_timing.burst_regs.emc_cfg_dig_dll & 0x1) {
+                DllEnableStall(fbio_cfg7);
+            }
+        }
+
+        reg::Write(s_emc_mapping + EMC_AUTO_CAL_CONFIG, emc_auto_cal_config);
+    }
+
+    void EristaMtcOps::CleanupActiveShadowCopy(Table &src_timing, Table &dst_timing) {
+        const int dram_type = reg::GetValue(s_emc_mapping + EMC_FBIO_CFG5, EMC_REG_BITS_MASK(FBIO_CFG5_DRAM_TYPE));
+        const u32 fbio_cfg7 = reg::Read(s_emc_mapping + EMC_FBIO_CFG7);
+
+        /* Change CFG_SWAP to ASSEMBLY_ONLY */
+        uint32_t emc_dbg = reg::Read(s_emc_mapping + EMC_DBG);
+        emc_dbg = ((emc_dbg & 0xF3FFFFFF) | 0x8000000);
+        reg::Write(s_emc_mapping + EMC_DBG, emc_dbg);
+
+        /* Change UPDATE_AUTO_CAL_IN_UPDATE to ALWAYS */
+        uint32_t emc_cfg_update = reg::Read(s_emc_mapping + EMC_CFG_UPDATE);
+        emc_cfg_update = ((emc_cfg_update & 0xFFFFFFF9) | 0x04);
+        reg::Write(s_emc_mapping + EMC_CFG_UPDATE, emc_cfg_update);
+
+        /* Request a timing update event */
+        TimingUpdate(fbio_cfg7);
+
+        /* Change UPDATE_AUTO_CAL_IN_UPDATE to NEVER */
+        emc_cfg_update = reg::Read(s_emc_mapping + EMC_CFG_UPDATE);
+        emc_cfg_update &= 0xFFFFFFF9;
+        reg::Write(s_emc_mapping + EMC_CFG_UPDATE, emc_cfg_update);
+
+        /* Change CFG_SWAP to ACTIVE_ONLY */
+        emc_dbg = reg::Read(s_emc_mapping + EMC_DBG);
+        emc_dbg &= 0xF3FFFFFF;
+        reg::Write(s_emc_mapping + EMC_DBG, emc_dbg);
+
+        /* Disable DLL and change CFG_DLL_MODE to RUN_PERIODIC */
+        uint32_t emc_cfg_dig_dll = reg::Read(s_emc_mapping + EMC_CFG_DIG_DLL);
+        emc_cfg_dig_dll = ((emc_cfg_dig_dll & 0xFFFFFF3E) | 0x80);
+        reg::Write(s_emc_mapping + EMC_CFG_DIG_DLL, emc_cfg_dig_dll);
+
+        /* Request a timing update event */
+        TimingUpdate(fbio_cfg7);
+
+        /* Disable or enable DLL */
+        emc_cfg_dig_dll = reg::Read(s_emc_mapping + EMC_CFG_DIG_DLL);
+        if (dst_timing.burst_regs.emc_cfg_dig_dll == 0x01) {
+            emc_cfg_dig_dll |= 0x01;
+        } else {
+            emc_cfg_dig_dll &= 0xFFFFFFFE;
+        }
+
+        /* Change CFG_DLL_MODE to RUN_PERIODIC */
+        emc_cfg_dig_dll = ((emc_cfg_dig_dll & 0xFFFFFF3F) | 0x80);
+        reg::Write(s_emc_mapping + EMC_CFG_DIG_DLL, emc_cfg_dig_dll);
+
+        /* Request a timing update event */
+        TimingUpdate(fbio_cfg7);
+
+        /* Wait for DLL_LOCK to be set */
+        uint32_t emc_dig_dll_status = 0;
+        do {
+            emc_dig_dll_status = reg::Read(s_emc_mapping + EMC_DIG_DLL_STATUS);
+        } while (!(emc_dig_dll_status & (1 << 15)));
+
+        /* Check if DRAM is LPDDR4 */
+        if (dram_type == DRAM_TYPE_LPDDR4) {
+            reg::Write(s_emc_mapping + EMC_RP, src_timing.burst_regs.emc_rp);
+            reg::Write(s_emc_mapping + EMC_R2P, src_timing.burst_regs.emc_r2p);
+            reg::Write(s_emc_mapping + EMC_W2P, src_timing.burst_regs.emc_w2p);
+            reg::Write(s_emc_mapping + EMC_TRPAB, src_timing.burst_regs.emc_trpab);
+        }
+
+        /* Request a timing update event */
+        TimingUpdate(fbio_cfg7);
+    }
+
+    void EristaMtcOps::Train(Table &src_timing, Table &dst_timing, u32 next_clk_src) {
+        /* Get dram dev num. */
+        const u32 dram_dev_num = (ReadMcRegister(MC_EMEM_ADR_CFG) & 1) + 1;
+
+        /* Write RAM patterns, if first training. */
+        if (!s_did_first_training) {
+            const auto * const pattern = GetEmcRamTrainingPattern();
+            for (u32 i = 0; i < 0x100; ++i) {
+                reg::Write(s_emc_mapping + EMC_TRAINING_PATRAM_DQ,   pattern[dst_timing.training_pattern].dq[i]);
+                reg::Write(s_emc_mapping + EMC_TRAINING_PATRAM_DMI,  pattern[dst_timing.training_pattern].dmi[i]);
+                reg::Write(s_emc_mapping + EMC_TRAINING_PATRAM_CTRL, 0x80000000 | i);
+            }
+
+            s_did_first_training = true;
+        }
+
+        /* Do training, if we need to. */
+        const u32 needed_training = dst_timing.needs_training;
+        if (needed_training && !dst_timing.trained) {
+            /* Determine what training to do. */
+            u32 training_params[8];
+            u32 num_params = 0;
+
+            if (needed_training & (CA_TRAINING | CA_VREF_TRAINING)) {
+                training_params[num_params++] = (needed_training & (CA_TRAINING | CA_VREF_TRAINING | BIT_LEVEL_TRAINING));
+            }
+            if (dram_dev_num == TWO_RANK) {
+                if (needed_training & (CA_TRAINING | CA_VREF_TRAINING)) {
+                    training_params[num_params++] = (needed_training & (CA_TRAINING | CA_VREF_TRAINING | TRAIN_SECOND_RANK | BIT_LEVEL_TRAINING));
+                }
+                if (needed_training & (QUSE_TRAINING | QUSE_VREF_TRAINING)) {
+                    training_params[num_params++] = (needed_training & (QUSE_TRAINING | QUSE_VREF_TRAINING | BIT_LEVEL_TRAINING));
+                    training_params[num_params++] = (needed_training & (QUSE_TRAINING | BIT_LEVEL_TRAINING));
+                }
+            } else {
+                if (needed_training & (QUSE_TRAINING | QUSE_VREF_TRAINING)) {
+                    training_params[num_params++] = (needed_training & (QUSE_TRAINING | QUSE_VREF_TRAINING | BIT_LEVEL_TRAINING));
+                }
+            }
+            if (needed_training & (WRITE_TRAINING | WRITE_VREF_TRAINING | READ_TRAINING | READ_VREF_TRAINING)) {
+                training_params[num_params++] = (needed_training & (WRITE_TRAINING | WRITE_VREF_TRAINING | READ_TRAINING | READ_VREF_TRAINING | BIT_LEVEL_TRAINING));
+            }
+
+            /* Apply all training. */
+            for (u32 i = 0; i < num_params; ++i) {
+                ChangeFrequency(src_timing, dst_timing, training_params[i], next_clk_src);
+                CleanupActiveShadowCopy(src_timing, dst_timing);
+            }
+
+            /* Set tables as trained. */
+            dst_timing.trained = 1;
+        }
+    }
+
+    s32 EristaMtcOps::PeriodicCompensation(Table &timing) {
+        if (timing.periodic_training) {
+            const int dram_dev_num = (ReadMcRegister(MC_EMEM_ADR_CFG) & 1) + 1;
+            const u32 fbio_cfg7 = timing.burst_regs.emc_fbio_cfg7;
+
+            uint32_t emc_cfg_o = reg::Read(s_emc_mapping + EMC_CFG);
+            uint32_t emc_cfg_dig_dll_o = reg::Read(s_emc_mapping + EMC_CFG_DIG_DLL);
+            uint32_t emc_cfg_update_o  = reg::Read(s_emc_mapping + EMC_CFG_UPDATE);
+            /*
+             * 1. Power optimizations should be off.
+             */
+            reg::Write(s_emc_mapping + EMC_CFG_DIG_DLL, emc_cfg_dig_dll_o & 0xFFFFFFFE);
+            reg::Write(s_emc_mapping + EMC_CFG_UPDATE, (emc_cfg_update_o & 0xFFFFF9FF) | 0x400);
+            reg::Write(s_emc_mapping + EMC_CFG, emc_cfg_o & 0x0FFFFFFF);
+
+            /* Do timing update. */
+            TimingUpdate(fbio_cfg7);
+
+            if (dram_dev_num == TWO_RANK) {
+                WaitForUpdate(EMC_EMC_STATUS, 0x30, false, fbio_cfg7);
+            } else {
+                WaitForUpdate(EMC_EMC_STATUS, 0x10, false, fbio_cfg7);
+            }
+
+            WaitForUpdate(EMC_EMC_STATUS, 0x300, false, fbio_cfg7);
+
+            WaitForUpdate(EMC_EMC_STATUS, 0x01, false, fbio_cfg7);
+
+            /*
+             * 2. osc kick off - this assumes training and dvfs have set
+             *    correct MR23.
+             */
+            StartPeriodicCompensation();
+
+            /*
+             * 3. Let dram capture its clock tree delays.
+             */
+            SleepUs(2 + ((ActualOscClocks(timing.run_clocks) * 1000) / timing.rate_khz));
+
+            /*
+             * 4. Check delta wrt previous values (save value if margin
+             *    exceeds what is set in table).
+             */
+            uint32_t del = UpdateClockTreeDelay(timing, timing, dram_dev_num, fbio_cfg7, PERIODIC_TRAINING_UPDATE);
+
+            /*
+             * 5. Apply compensation w.r.t. trained values (if clock tree
+             *    has drifted more than the set margin).
+             */
+            if (timing.tree_margin < ((del * 128 * (timing.rate_khz / 1000)) / 1000000)) {
+                for (u32 i = 0; i < util::size(PeriodicCompensationRegisters); ++i) {
+                    reg::Write(s_emc_mapping + PeriodicCompensationRegisters[i], ApplyPeriodicCompensationTrimmer(timing, PeriodicCompensationRegisters[i]));
+                }
+            }
+
+            /* Restore register values. */
+            reg::Write(s_emc_mapping + EMC_CFG, emc_cfg_o);
+            reg::Write(s_emc_mapping + EMC_CFG_DIG_DLL, emc_cfg_dig_dll_o);
+            reg::Write(s_emc_mapping + EMC_TIMING_CONTROL, 1);
+            reg::Write(s_emc_mapping + EMC_CFG_UPDATE, emc_cfg_update_o);
+        }
+
+        return 0;
+    }
+
+    u32 EristaMtcOps::SelectClockSource(const Table &src, const Table &dst, bool &next_is_pllmb) {
+        /* Get the old 2x clock source. */
+        const u32 prev_2x_clk_src = reg::GetField(ReadCarReg(CLK_RST_CONTROLLER_CLK_SOURCE_EMC), CLK_RST_REG_BITS_MASK(CLK_SOURCE_EMC_EMC_2X_CLK_SRC));
+
+        /* Set next_is_pllmb. */
+        next_is_pllmb = prev_2x_clk_src == PLLMB_UD || prev_2x_clk_src == PLLMB_OUT0;
+
+
+        /* Reprogram pll. */
+        if (IsPllmReprogramRequired(dst.rate_khz, dst.clk_src_emc, src.rate_khz, src.clk_src_emc)) {
+            if (prev_2x_clk_src == PLLMB_UD || prev_2x_clk_src == PLLMB_OUT0) {
+                next_is_pllmb = false;
+            } else if (prev_2x_clk_src == PLLM_UD || prev_2x_clk_src == PLLM_OUT0) {
+                next_is_pllmb = !next_is_pllmb;
+            }
+
+            return ProgramPllm(dst.rate_khz, dst.clk_src_emc, next_is_pllmb);
+        }
+
+        u32 next_clk_src = dst.clk_src_emc;
+
+        const u32 next_2x_clk_src = reg::GetField(next_clk_src, CLK_RST_REG_BITS_MASK(CLK_SOURCE_EMC_EMC_2X_CLK_SRC));
+        if (next_2x_clk_src == PLLM_UD || next_2x_clk_src == PLLMB_UD) {
+            if (next_is_pllmb) {
+                reg::SetField(next_clk_src, CLK_RST_REG_BITS_VALUE(CLK_SOURCE_EMC_EMC_2X_CLK_SRC, PLLMB_UD));
+            }
+        } else if (next_2x_clk_src == PLLM_OUT0 || next_2x_clk_src == PLLMB_OUT0) {
+            if (next_is_pllmb) {
+                reg::SetField(next_clk_src, CLK_RST_REG_BITS_VALUE(CLK_SOURCE_EMC_EMC_2X_CLK_SRC, PLLMB_OUT0));
+            }
+        }
+
+        return next_clk_src;
+    }
+
+    void EristaMtcOps::UpdateNextPll(const Table &src, const Table &dst, bool &next_is_pllmb) {
+        if (IsPllmReprogramRequired(dst.rate_khz, dst.clk_src_emc, src.rate_khz, src.clk_src_emc)) {
+            next_is_pllmb = !next_is_pllmb;
+        }
+    }
+
+    void EristaMtcOps::AfterSwitch(Table &dst, u32 table_count) {
+        if (dst.periodic_training) {
+            PeriodicCompensation(dst);
+
+            if (table_count % 3 == 0) {
+                SleepUs(100);
+            }
+
+            if (table_count % 201 == 0) {
+                SleepUs(100000);
+            }
+        }
+    }
+
+}

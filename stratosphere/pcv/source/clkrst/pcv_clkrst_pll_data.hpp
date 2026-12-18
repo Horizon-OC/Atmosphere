@@ -36,6 +36,8 @@ namespace ams::pcv::clkrst {
         void SetupPllRefET210B01(const ClkPllInfo &info);
         void SetupPllUT210(const ClkPllInfo &info);
         void SetupPllUT210B01(const ClkPllInfo &info);
+        void SetupPllMT210(const ClkPllInfo &info);
+        void SetupPllMT210B01(const ClkPllInfo &info);
 
         #include "pcv_clkrst_pll_data.inc"
 

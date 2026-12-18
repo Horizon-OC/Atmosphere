@@ -20,6 +20,7 @@
 #include "pcv_clkrst_device_info.hpp"
 #include "pcv_clkrst_device_clock.hpp"
 #include "pcv_clkrst_device_clock_reg.hpp"
+#include "pcv_clkrst_soc_dvfs.hpp"
 #include "pcv_clkrst_table_util.hpp"
 #include "pcv_clkrst_pll.hpp"
 #include "vapours/assert.hpp"
@@ -121,15 +122,19 @@ namespace ams::pcv::clkrst {
                 return true;
             }
 
-            if (!enable) {
-                AMS_ABORT("TODO UpdateSocDvfs");
-            }
-            auto source = ReadDeviceClockSource(*clock.reg_info);
-            if (source.freq_khz == 0) {
-                return false;
+            Dvfs &dvfs = *static_cast<Dvfs *>(clock.dvfs);
+
+            s32 freq_index = 0;
+            if (enable) {
+                const auto source = ReadDeviceClockSource(*clock.reg_info);
+                if (static_cast<s32>(source.freq_khz) <= 0) {
+                    return false;
+                }
+
+                freq_index = FindFreqIndex(dvfs, static_cast<u64>(source.freq_khz) * 1000);
             }
 
-            AMS_ABORT("UNIMPLEMENTED DVFS.");
+            return UpdateSocDvfs(dvfs, freq_index, SocDvfsMode_Update);
         }
 
         bool SetResetModule(u32 mc_client_id, u32 rst_set_reg, u32 bank_bit) {

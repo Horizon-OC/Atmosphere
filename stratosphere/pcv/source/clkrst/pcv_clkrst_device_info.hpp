@@ -15,6 +15,7 @@
  */
 #pragma once
 #include <stratosphere.hpp>
+#include "pcv_clkrst_dvfs.hpp"
 #include "pcv_clkrst_pll_source.hpp"
 
 namespace ams::pcv::clkrst {
@@ -72,7 +73,7 @@ namespace ams::pcv::clkrst {
         u32 max_freq_khz;
         u32 parent_ids[8];
         const char *gate_clock_name;
-        void *dvfs;
+        Dvfs *dvfs;
         u32 parent_fixed_div[8];
     };
 

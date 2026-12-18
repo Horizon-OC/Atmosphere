@@ -27,6 +27,7 @@
 #include "pcv_clkrst_pll_source.hpp"
 #include "pcv_clkrst_pmu.hpp"
 #include "pcv_clkrst_soc_dvfs.hpp"
+#include "pcv_clkrst_emc_dvfs.hpp"
 #include "pcv_clkrst_system_clock.hpp"
 
 namespace ams::pcv::clkrst {
@@ -897,6 +898,9 @@ namespace ams::pcv::clkrst {
 
         /* Initialize soc dvfs */
         InitializeSocDvfs(GetSocSpeedo(), is_mariko, g_soc_dvfs_rail);
+
+        /* Finish by initializing and training memory */
+        InitializeEmcDvfs(is_mariko);
     }
 
 }

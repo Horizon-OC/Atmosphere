@@ -15,11 +15,13 @@
  */
 
 #include <stratosphere.hpp>
+#include "pcv_clkrst_dvfs.hpp"
 #include "pcv_clkrst_pll_source.hpp"
 #include "pcv_clkrst_device_info.hpp"
 #include "pcv_clkrst_device_clock.hpp"
 #include "pcv_clkrst_device_clock_reg.hpp"
 #include "pcv_clkrst_pll.hpp"
+#include "pcv_clkrst_soc_dvfs.hpp"
 #include "vapours/assert.hpp"
 
 namespace ams::pcv::clkrst {
@@ -237,17 +239,24 @@ namespace ams::pcv::clkrst {
             return true;
         }
 
+        s32 cur_index = 0;
+        s32 target_index = 0;
         /* Apply voltage when going faster. */
-        if (clock.dvfs != nullptr) {
-            AMS_ABORT("TODO DVFS");
+        if (info->dvfs != nullptr) {
+            cur_index    = info->dvfs->cur_freq_index;
+            target_index = FindFreqIndex(*info->dvfs, static_cast<u64>(freq_khz) * 1000);
+
+            if (cur_index < target_index && !UpdateSocDvfs(*info->dvfs, target_index, SocDvfsMode_Update)) {
+                return false;
+            }
         }
 
         /* Actually apply the frequency */
         SetDeviceClockSourceAndDivider(*info, new_mux, new_div);
 
         /* Lower voltage when going to a slower clock */
-        if (clock.dvfs != nullptr) {
-            AMS_ABORT("TODO DVFS");
+        if (cur_index > target_index) {
+            UpdateSocDvfs(*info->dvfs, target_index, SocDvfsMode_Update);
         }
 
         return true;

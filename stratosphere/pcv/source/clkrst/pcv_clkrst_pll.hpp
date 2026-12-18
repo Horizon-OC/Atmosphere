@@ -19,6 +19,12 @@
 
 namespace ams::pcv::clkrst {
 
+    namespace mariko {
+
+        struct EmcDvfsTimingTable;
+
+    }
+
     struct ClkPllCfg {
         u32 inHz;
         u32 outHz;
@@ -164,6 +170,10 @@ namespace ams::pcv::clkrst {
 
     bool SetPllClockSrcFreq(size_t pll_index, u32 freq_khz, u32 flags);
     void DisablePllX();
+    void DisableMemoryPll(size_t pll_index);
+    bool IsPllmReprogramRequired(u32 next_rate_khz, u32 next_clk_src, u32 prev_rate_khz, u32 prev_clk_src);
+    u32 ProgramPllm(u32 next_rate_khz, u32 next_clk_src, bool is_pllmb);
+    u32 ProgramPllm(u32 next_rate_khz, u32 next_clk_src, u32 ret_clk_src, bool is_pllmb, const mariko::EmcDvfsTimingTable &timing);
     bool GetNSetPllConfigParam(const ClkPllInfo &info, u32 ref_khz, u32 target_khz, u32 flags);
 
 }

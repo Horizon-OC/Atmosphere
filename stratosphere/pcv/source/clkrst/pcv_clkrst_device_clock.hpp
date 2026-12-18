@@ -29,7 +29,7 @@ namespace ams::pcv::clkrst {
         u32 clk_enb_clr_reg;
         u32 bank_bit;
         u8  touched;
-        void *dvfs;
+        Dvfs *dvfs;
         ClkDeviceRegInfo *reg_info;
     };
     static_assert(sizeof(ClkDeviceClock) == 0x38);

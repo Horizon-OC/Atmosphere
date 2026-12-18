@@ -14,12 +14,14 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "pcv_clkrst_soc_dvfs.hpp"
 #include "pcv_clkrst_cvb.hpp"
 #include "pcv_clkrst_dvfs.hpp"
 #include "pcv_clkrst_dvfs_rail.hpp"
 #include "pcv_clkrst_dvfs_thermal.hpp"
 #include "pcv_clkrst_pmu.hpp"
 #include "../pcv_hardware_type.hpp"
+#include "vapours/assert.hpp"
 #include <stratosphere.hpp>
 
 namespace ams::pcv::clkrst {
@@ -227,6 +229,97 @@ namespace ams::pcv::clkrst {
             rail.thermal_limit_count = SocThermalLimitCount;
         }
 
+        s32 GetMaxSocMillivolts() {
+            s32 mv = g_soc_millivolts[0];
+
+            for (size_t i = 0; i < g_soc_dvfs_size; ++i) {
+                const auto &entry = g_soc_dvfs[i];
+                if (entry.is_unused || entry.cur_freq_index < 0) {
+                    continue;
+                }
+
+                s32 idx = std::max(entry.cur_freq_index, entry.min_voltage_freq_index);
+                mv      = std::max(mv, entry.millivolts[idx]);
+            }
+
+            return mv;
+        }
+
+        bool UpdateSocVoltage(DvfsRail *rail, s32 target_mv) {
+            if (rail->thermal_limits != nullptr && rail->new_thermal_index < rail->thermal_limit_count) {
+                target_mv = std::max(target_mv, rail->thermal_limits[rail->new_thermal_index].min_millivolts);
+            }
+
+            return SetDvfsVoltage(rail, target_mv);
+        }
+
+    }
+
+    u32 GetProcessId() {
+        return g_soc_process_id;
+    }
+
+    Dvfs *GetSocDvfs(const char *clock_name) {
+        AMS_ABORT_UNLESS(clock_name != nullptr);
+
+        if (g_soc_dvfs_size == 1) {
+            return nullptr;
+        }
+
+        for (size_t i = 0; i < g_soc_dvfs_size; ++i) {
+            if (strcasecmp(g_soc_dvfs[i].clock_name, clock_name) == 0) {
+                return std::addressof(g_soc_dvfs[i]);
+            }
+        }
+
+        return nullptr;
+    }
+
+    bool UpdateSocDvfs(Dvfs &dvfs, s32 freq_index, SocDvfsMode mode) {
+        AMS_ABORT_UNLESS(static_cast<size_t>(freq_index) < dvfs.num_freqs);
+
+        switch (mode) {
+            case SocDvfsMode_Init: {
+                dvfs.cur_freq_index = freq_index;
+                return true;
+            }
+            case SocDvfsMode_Update: {
+                if (dvfs.cur_freq_index < 0) {
+                    return false;
+                }
+
+                const auto *millivolts = dvfs.millivolts;
+                s32 current_freq_index = dvfs.cur_freq_index;
+                if (current_freq_index == freq_index) {
+                    return true;
+                }
+
+                dvfs.prev_freq_index = current_freq_index;
+                dvfs.cur_freq_index  = freq_index;
+
+                if (millivolts[freq_index] == millivolts[current_freq_index]) {
+                    return true;
+                }
+
+                auto *rail                    = dvfs.rail;
+                const bool rail_in_transition = (rail->millivolts != rail->new_millivolts);
+                s32 target_mv                 = millivolts[std::max(current_freq_index, dvfs.min_voltage_freq_index)];
+
+                if (rail_in_transition || target_mv < rail->millivolts) {
+                    target_mv = GetMaxSocMillivolts();
+                }
+
+                return UpdateSocVoltage(rail, target_mv);
+            }
+            case SocDvfsMode_Recompute: {
+                auto *rail = dvfs.rail;
+
+                s32 target_mv = GetMaxSocMillivolts();
+
+                return UpdateSocVoltage(rail, target_mv);
+            }
+            AMS_UNREACHABLE_DEFAULT_CASE();
+        }
     }
 
     void InitializeSocDvfs(u32 soc_speedo, bool is_mariko, DvfsRail &soc_rail) {
