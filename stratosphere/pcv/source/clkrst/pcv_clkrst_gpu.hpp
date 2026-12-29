@@ -19,6 +19,8 @@
 
 namespace ams::pcv::clkrst {
 
+    void InitGpuClockMappings();
+    Result GetGpcClockCounterRate(u32 *out_rate_khz);
     u32 GetGpcPllFreqKhz();
 
 }
